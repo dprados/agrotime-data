@@ -1,0 +1,148 @@
+name: Daily
+
+on:
+  schedule:
+    - cron: "5 10 * * *"   # ECMWF 00z 0.1° complete ~09:35 UTC; ICON-EU 06z and AROME 06z ready
+    - cron: "5 22 * * *"   # ECMWF 12z (~21:35 UTC)
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Send push alerts to CloudKit (otherwise dry run)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write     # state release asset
+  pages: write
+  id-token: write
+  issues: write       # failure issue
+  actions: write      # prune caches
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install
+        run: python -m pip install --quiet -r requirements.txt -r requirements-dev.txt
+
+      - name: Test
+        run: python -m pytest -q tests
+
+      - name: Restore state (cache)
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Restore state (release backup)
+        if: steps.cache.outputs.cache-matched-key == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p state
+          if gh release download state --pattern state.tar.gz --dir . 2>/dev/null; then
+            tar -xzf state.tar.gz && rm state.tar.gz && echo "state restored from release"
+          else
+            echo "no state backup yet"
+          fi
+
+      - name: Build
+        env:
+          CK_CONTAINER: ${{ vars.CK_CONTAINER }}
+          CK_ENV: ${{ vars.CK_ENV }}
+          CK_OMIT_FIELDS: ${{ vars.CK_OMIT_FIELDS }}
+          CK_KEY_ID: ${{ secrets.CK_KEY_ID }}
+          CK_KEY_PEM: ${{ secrets.CK_KEY_PEM }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.push }}" != "true" ]; then PUSH_FLAG="--no-push"; fi
+          python -m agrotime_pipeline.daily --site site/v1 --state state $PUSH_FLAG
+
+      - name: Static files
+        run: |
+          cp -r data/static/soil site/v1/soil
+          cat > site/index.html <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>agrotime-data</title>
+          <p>Open data for the Agrotime app. See <a href="v1/index/meta.json">v1/index/meta.json</a>.
+          Sources: ECMWF (CC BY 4.0), Deutscher Wetterdienst (CC BY 4.0), Météo-France (Licence Ouverte 2.0),
+          Copernicus Climate Change Service ERA5 (CC BY 4.0), ISRIC SoilGrids (CC BY 4.0),
+          EUMETNET MeteoAlarm geocodes.</p>
+          HTML
+
+      - name: Validate
+        run: python -m agrotime_pipeline.validate site/v1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Agrotime build'
+            echo '```json'
+            cat report.json 2>/dev/null || echo '{}'
+            echo '```'
+            echo "Site: $(du -sh site 2>/dev/null | cut -f1), files: $(find site -type f 2>/dev/null | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save state (cache)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+
+      - name: Save state (release backup)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf state.tar.gz state
+          gh release view state >/dev/null 2>&1 || gh release create state --title "Pipeline state" --notes "Internal state backup (history, alert ledger). Overwritten on every run."
+          gh release upload state state.tar.gz --clobber
+
+      - name: Prune old caches
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --key state- --sort created_at --order desc --limit 100 --json id -q '.[3:][].id' \
+            | xargs -r -n1 gh cache delete
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - name: Open an issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --title "Daily build failed $(date -u +%F)" \
+            --body "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

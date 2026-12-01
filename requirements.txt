@@ -1,0 +1,9 @@
+# Runtime dependencies (GitHub Actions, Python 3.12).
+numpy>=2.0
+requests>=2.31
+eccodes>=2.38
+cryptography>=42
+zarr>=2.18,<3
+fsspec>=2024.6
+aiohttp>=3.9
+rasterio>=1.4         # soil.py: SoilGrids COGs over HTTP (wheel bundles GDAL/PROJ)
