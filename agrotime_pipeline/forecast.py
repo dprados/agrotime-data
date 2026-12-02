@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import warnings
 
 import numpy as np
 
@@ -17,6 +18,8 @@ from .sources.points import PointData
 from .tiles import Tile
 
 STATE_FIELDS = ("t", "td", "u", "v", "cc", "skt", "st1", "st2", "st3", "sm1", "sm2", "sm3", "cape")
+# Model agreement (contract §3, `p.tsp`): 2 m temperature spread between models over the first hours.
+SPREAD_HOURS = 72
 ACC_FIELDS = ("tp_acc", "ssrd_acc")
 H = 3600
 
@@ -123,11 +126,32 @@ def resample(src: PointData, tgt: np.ndarray, steps: np.ndarray) -> dict[str, np
     return out
 
 
+def temperature_spread(members: list[np.ndarray], steps: np.ndarray,
+                       hours: int = SPREAD_HOURS) -> np.ndarray:
+    """Max − min of 2 m temperature between the models that have a value at each step.
+
+    `members`: (N, nt) arrays already resampled to the target times (NaN = no data).
+    NaN where fewer than two models have data or beyond `hours`.
+    """
+    stack = np.stack(members)                                   # (M, N, nt)
+    have = np.isfinite(stack).sum(axis=0)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)         # all-NaN slices
+        spread = np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0)
+    spread = spread.astype(np.float32)
+    spread[(have < 2) | (np.asarray(steps)[None, :] > hours)] = np.nan
+    return spread
+
+
 def blend(ecmwf: PointData, icon: PointData | None, arome: PointData | None):
-    """-> (t0, steps, fields{name: (N, nt)}, model_per_step[str])."""
+    """-> (t0, steps, fields{name: (N, nt)}, model_per_step[str]).
+
+    `fields["tsp"]` is the 2 m temperature spread between models (see `temperature_spread`).
+    """
     t0 = parse_run(ecmwf.run)
     tgt, steps = target_times(t0)
     base = resample(ecmwf, tgt, steps)
+    members = [base["t"].copy()] if "t" in base else []
     names = ["ecmwf"] * len(tgt)
     best = np.zeros(len(tgt))
     for src, only in ((icon, ("t", "td", "u", "v", "wg", "tp", "cc")),
@@ -138,6 +162,8 @@ def blend(ecmwf: PointData, icon: PointData | None, arome: PointData | None):
         if not w.any():
             continue
         r = resample(src, tgt, steps)
+        if "t" in r and members:
+            members.append(r["t"])
         for k in only:
             if k not in r or k not in base:
                 continue
@@ -148,6 +174,8 @@ def blend(ecmwf: PointData, icon: PointData | None, arome: PointData | None):
         for i in np.nonzero(w >= np.maximum(best, 0.5))[0]:
             names[i] = src.name
             best[i] = w[i]
+    if members:
+        base["tsp"] = temperature_spread(members, steps)
     return t0, steps, base, names
 
 
@@ -172,7 +200,17 @@ def point_record(f: dict[str, np.ndarray], i: int) -> dict:
         "st": [_ints(f[k][i], 10) for k in ("st1", "st2", "st3")],
         "sm": [_ints(f[k][i], 1000) for k in ("sm1", "sm2", "sm3")],
         "cape": _ints(f["cape"][i], 1),
+        **_spread(f, i),
     }
+
+
+def _spread(f: dict[str, np.ndarray], i: int) -> dict:
+    """`tsp` only up to the last step with a value (≤ 72 h), so the file stays small; omitted if empty."""
+    if "tsp" not in f:
+        return {}
+    vals = _ints(f["tsp"][i], 10)
+    last = max((k for k, x in enumerate(vals) if x is not None), default=-1)
+    return {"tsp": vals[:last + 1]} if last >= 0 else {}
 
 
 def write_points(out_dir: str, tiles: list[Tile], t0: int, steps, fields, models, run: str,

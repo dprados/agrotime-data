@@ -50,4 +50,19 @@ ATTRIBUTION = [
     "Copernicus Climate Change Service, ERA5 (CC BY 4.0)",
     "MeteoAlarm / EUMETNET",
     "ISRIC SoilGrids (CC BY 4.0)",
+    "EUMETNET OPERA radar (CC BY 4.0)",
 ]
+
+# ------------------------------------------------------- EUMETNET OPERA radar composites (CC BY 4.0)
+# 30-day S3 cache of the composites; the first base that has a file wins (primary → backup).
+OPERA_BASES = [
+    "https://s3.waw3-1.cloudferro.com/openradar-24h",
+    "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup",
+]
+OPERA_ATTRIBUTION = "Radar: EUMETNET OPERA (CC BY 4.0)"
+OPERA_MIN_QUALITY = 0.3        # OPERA quality1 (0–1); below this a pixel is missing
+# Boxes (lat_min, lat_max, lon_min, lon_max) never sampled and published as `covered: false`.
+# Italy: no Italian radar feeds OPERA (2026-12); what the composite shows there comes from French,
+# Swiss, Slovenian and Croatian radars at long range and gave 12 % of the model rain over
+# 18 Nov–1 Dec 2026 in the north (Po valley, Bologna). Better «sin radar» than a dry lie.
+OPERA_EXCLUDE = [(35.5, 47.5, 6.5, 19.0)]

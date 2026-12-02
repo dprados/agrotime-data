@@ -82,7 +82,7 @@ jobs:
           <!doctype html><meta charset="utf-8"><title>agrotime-data</title>
           <p>Open data for the Agrotime app. See <a href="v1/index/meta.json">v1/index/meta.json</a>.
           Sources: ECMWF (CC BY 4.0), Deutscher Wetterdienst (CC BY 4.0), Météo-France (Licence Ouverte 2.0),
-          Copernicus Climate Change Service ERA5 (CC BY 4.0), ISRIC SoilGrids (CC BY 4.0),
+          Copernicus Climate Change Service ERA5 (CC BY 4.0), ISRIC SoilGrids (CC BY 4.0), EUMETNET OPERA radar (CC BY 4.0),
           EUMETNET MeteoAlarm geocodes.</p>
           HTML
 

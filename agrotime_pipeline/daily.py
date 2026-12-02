@@ -7,6 +7,7 @@ State (`--state`, kept between runs with actions/cache and recoverable from the 
   state/hist/{tile}/{year}.json   internal per-tile history
   state/ifs_hourly.npz            first 30 h of the last 00z run (becomes "yesterday" tomorrow)
   state/alerts.json               push ledger (written by alerts.py)
+  state/obs/hourly.npz            observed radar rain per point, last 32 days (observed.py)
 """
 from __future__ import annotations
 
@@ -132,6 +133,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tiles", default="")
     ap.add_argument("--no-push", action="store_true")
     ap.add_argument("--history-minutes", type=float, default=20)
+    ap.add_argument("--observed-minutes", type=float, default=15)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     memory_guard()
@@ -172,6 +174,18 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001
         log.exception("history failed")
         meta["sources"]["history"] = {"ok": False, "detail": str(e)[:300]}
+
+    # 2b. Observed rain from the OPERA radar (best effort: a failure keeps the previous obs/ files).
+    try:
+        from . import observed
+        rep = observed.run(a.state, a.site, tiles, only=land, now=now,
+                           max_seconds=a.observed_minutes * 60)
+        report["observed"] = rep
+        meta["obs_until"] = rep.get("obs_until")
+        meta["sources"]["observed"] = {"ok": rep["ok"], "detail": json.dumps(rep)[:300]}
+    except Exception as e:  # noqa: BLE001
+        log.exception("observed rain failed")
+        meta["sources"]["observed"] = {"ok": False, "detail": str(e)[:300]}
 
     # 3. Official warnings and 4. push alerts: wired in by integrate_alerts() once available.
     try:

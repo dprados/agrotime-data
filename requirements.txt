@@ -6,4 +6,4 @@ cryptography>=42
 zarr>=2.18,<3
 fsspec>=2024.6
 aiohttp>=3.9
-rasterio>=1.4         # soil.py: SoilGrids COGs over HTTP (wheel bundles GDAL/PROJ)
+rasterio>=1.4         # soil.py (SoilGrids COGs) and sources/opera.py (OPERA radar GeoTIFFs); wheel bundles GDAL/PROJ
