@@ -1,0 +1,26 @@
+name: Watchdog
+
+# Checks the PUBLISHED data every 4 h and opens/closes «[watchdog]» issues (GitHub emails the owner).
+# Independent of Daily: it also catches Daily not running at all.
+on:
+  schedule:
+    - cron: "41 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check published data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m agrotime_pipeline.watchdog --github || true
