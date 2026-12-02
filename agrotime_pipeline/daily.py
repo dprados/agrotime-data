@@ -54,8 +54,12 @@ def append_saved_day(path: str, state_hist: str, today: dt.date) -> list[str]:
     tiles = [Tile.from_id(str(t)) for t in z["tiles"]]
     ids = [pid for t in tiles for pid in t.point_ids()]
     names = ("t", "td", "skt", "pr", "rad", "ws10", "sm1")
-    by_point = {pid: {n: z[n][i] for n in names} for i, pid in enumerate(ids)}
-    elev = {pid: float(z["elev"][i]) for i, pid in enumerate(ids)}
+    # Load each array ONCE: every `z[name]` access on an NpzFile decompresses the whole array again,
+    # and `z[name][i]` keeps that full copy alive. Per point that was ~150 GB (runner OOM, 2026-12-02).
+    arrays = {n: z[n] for n in names}
+    elevs = z["elev"]
+    by_point = {pid: {n: arrays[n][i] for n in names} for i, pid in enumerate(ids)}
+    elev = {pid: float(elevs[i]) for i, pid in enumerate(ids)}
     return history.append_ifs(day, z["times"], by_point, state_hist, elev_by_point=elev)
 
 
@@ -71,7 +75,7 @@ def write_zones(site: str, zmap: dict) -> None:
         json.dump({"v": config.SCHEMA_VERSION, "zones": names}, fh, separators=(",", ":"), ensure_ascii=False)
 
 
-def memory_guard(limit_gb: float = 12.0, every_s: float = 30.0) -> None:
+def memory_guard(limit_gb: float = 10.0, every_s: float = 10.0) -> None:
     """Log RSS and free memory every `every_s`; above `limit_gb` dump all stacks and exit.
 
     A GitHub runner that runs out of memory dies without logs ("lost communication with the
@@ -100,13 +104,17 @@ def memory_guard(limit_gb: float = 12.0, every_s: float = 30.0) -> None:
             pass
         return -1.0
 
+    n_checks = [0]
+
     def loop():
         peak = 0.0
         while True:
             r = rss_gb()
             peak = max(peak, r)
-            log.info("mem: rss %.2f GB (peak %.2f), available %.2f GB", r, peak, avail_gb())
-            if r > limit_gb or 0 <= avail_gb() < 0.8:
+            n_checks[0] += 1
+            if n_checks[0] % 6 == 1:
+                log.info("mem: rss %.2f GB (peak %.2f), available %.2f GB", r, peak, avail_gb())
+            if r > limit_gb or 0 <= avail_gb() < 2.0:
                 log.error("mem: limit reached (rss %.2f GB); dumping stacks and exiting", r)
                 faulthandler.dump_traceback(all_threads=True)
                 sys.stderr.flush()
