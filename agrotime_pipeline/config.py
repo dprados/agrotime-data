@@ -51,6 +51,7 @@ ATTRIBUTION = [
     "MeteoAlarm / EUMETNET",
     "ISRIC SoilGrids (CC BY 4.0)",
     "EUMETNET OPERA radar (CC BY 4.0)",
+    "Fuente: AEMET (pluviómetros de las estaciones automáticas, AEMET OpenData)",
 ]
 
 # ------------------------------------------------------- EUMETNET OPERA radar composites (CC BY 4.0)
@@ -66,3 +67,9 @@ OPERA_MIN_QUALITY = 0.3        # OPERA quality1 (0–1); below this a pixel is m
 # Swiss, Slovenian and Croatian radars at long range and gave 12 % of the model rain over
 # 18 Nov–1 Dec 2026 in the north (Po valley, Bologna). Better «sin radar» than a dry lie.
 OPERA_EXCLUDE = [(35.5, 47.5, 6.5, 19.0)]
+
+# ------------------------------------------------------- AEMET OpenData rain gauges (Spain)
+# Legal notice (aemet.es/es/nota_legal): reuse allowed, commercial or not; a value-added service
+# must name AEMET as the owner: «Fuente: AEMET». The API key comes from AEMET_API_KEY (CI secret)
+# or the file named by AEMET_API_KEY_FILE; without it the observed rain is radar only.
+AEMET_ATTRIBUTION = "Fuente: AEMET"

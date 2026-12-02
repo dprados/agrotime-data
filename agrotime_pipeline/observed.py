@@ -313,13 +313,359 @@ def _tenths(a: np.ndarray) -> list:
     return [None if x < 0 else int((int(x) + 5) // 10) for x in a]
 
 
+# ------------------------------------------------------------------ AEMET rain gauges (merge)
+# (a) Mean-field bias of the radar per region, from co-located gauge/radar hourly pairs;
+# (b) gauge-only estimate (IDW) at points without reliable radar; (c) leave-one-out check.
+BIAS_DAYS = 14                 # pairs from the last 14 days (same window as `covered`)
+WET_PAIR_MM = 0.2              # an hourly pair counts if gauge or radar ≥ 0.2 mm (the gauge resolution is 0.1–0.2)
+BIAS_MIN_WET_PAIRS = 30        # per region…
+BIAS_MIN_STATIONS = 3          # … from at least 3 gauges
+BIAS_MIN_RADAR_MM = 5.0        # … and some radar rain to divide by
+BIAS_CLAMP = (0.5, 3.0)
+BIAS_OUTLIER = np.log(4.0)     # a gauge whose own ratio is > 4× off the regional median is left out
+REGION_DEGREES = (1, 2)        # 1° box, else the aligned 2° box, else the whole domain
+APPLY_KM = 50.0                # the ratio only applies within 50 km of a gauge that went into it
+FILL_IDW_KM = 25.0
+FILL_MIN_GAUGES = 2
+FILL_NEAREST_KM = 10.0
+LOO_MIN_HOURS = 12             # a gauge-day counts in the check with ≥ 12 hours valid on both sides
+GAUGE_SOURCE_RADAR, GAUGE_SOURCE_MIXED, GAUGE_SOURCE_GAUGES = "radar", "radar+gauges", "gauges"
+
+
+def gauge_store_path(state_dir: str) -> str:
+    return os.path.join(state_dir, "obs", "gauges.npz")
+
+
+def _ll_of(point_id: str) -> tuple[float, float]:
+    a, b = point_id.split("_")
+    return float(a), float(b)
+
+
+def on_times(src_times: np.ndarray, src: np.ndarray, times: np.ndarray, missing=np.nan) -> np.ndarray:
+    """Columns of `src` (…, len(src_times)) re-indexed to `times`; absent hours = `missing`."""
+    out = np.full(src.shape[:-1] + (len(times),), missing, dtype=src.dtype)
+    if not len(src_times) or not len(times):
+        return out
+    pos = np.searchsorted(src_times, times)
+    pc = np.minimum(pos, len(src_times) - 1)
+    have = src_times[pc] == times
+    out[..., have] = src[..., pc[have]]
+    return out
+
+
+def radar_at_gauges(st: Store, v: np.ndarray, glat, glon, times: np.ndarray) -> np.ndarray:
+    """Radar (mm, NaN missing) of the grid point nearest each gauge, on `times` -> (ns, nh).
+
+    That point's value is the median of the 3 × 3 pixels (~6 km) around it, ≤ 0.05° from the
+    gauge: exactly what the app shows for a parcel at the gauge.
+    """
+    from .tiles import point_for
+    idx = {p: i for i, p in enumerate(st.points)}
+    rows = np.array([idx.get(point_for(float(a), float(b)), -1) for a, b in zip(glat, glon)], dtype=int)
+    vm = np.where(v >= 0, v / 100.0, np.nan).astype(np.float32)
+    out = np.full((len(rows), len(times)), np.nan, dtype=np.float32)
+    ok = rows >= 0
+    if ok.any() and len(st.times):
+        out[ok] = on_times(st.times, vm[rows[ok]], times)
+    return out
+
+
+@dataclass
+class Bias:
+    """Per-gauge sums over the wet pairs, and the regional ratios built from them."""
+    lat: np.ndarray
+    lon: np.ndarray
+    g: np.ndarray          # (ns,) gauge mm over the station's wet pairs
+    r: np.ndarray          # (ns,) radar mm over the same pairs
+    n: np.ndarray          # (ns,) number of wet pairs
+    min_pairs: int = BIAS_MIN_WET_PAIRS
+    disabled: frozenset = frozenset()      # region keys where the check said "worse": ratio 1
+
+    @classmethod
+    def from_pairs(cls, lat, lon, G: np.ndarray, R: np.ndarray, wet_mm: float = WET_PAIR_MM,
+                   usable: np.ndarray | None = None, **kw) -> "Bias":
+        """G, R (ns, n) mm with NaN missing: hourly (or daily) gauge and radar at each gauge."""
+        both = ~np.isnan(G) & ~np.isnan(R)
+        wet = both & ((np.nan_to_num(G) >= wet_mm) | (np.nan_to_num(R) >= wet_mm))
+        if usable is not None:
+            wet &= np.asarray(usable, bool)[:, None]
+        return cls(np.asarray(lat, float), np.asarray(lon, float), np.where(wet, G, 0).sum(axis=1),
+                   np.where(wet, R, 0).sum(axis=1), wet.sum(axis=1), **kw)
+
+    def _region(self, sel: np.ndarray) -> tuple[float | None, int, int]:
+        """Robust ratio of the selected gauges -> (ratio or None, wet pairs, gauges used)."""
+        sel = sel & (self.n > 0)
+        if sel.sum() < BIAS_MIN_STATIONS:
+            return None, int(self.n[sel].sum()), int(sel.sum())
+        lr = np.log((self.g[sel] + 1) / (self.r[sel] + 1))
+        keep = np.zeros_like(sel)
+        keep[np.nonzero(sel)[0]] = np.abs(lr - np.median(lr)) <= BIAS_OUTLIER
+        n, k = int(self.n[keep].sum()), int(keep.sum())
+        rs = float(self.r[keep].sum())
+        if k < BIAS_MIN_STATIONS or n < self.min_pairs or rs < BIAS_MIN_RADAR_MM:
+            return None, n, k
+        return float(np.clip(self.g[keep].sum() / rs, *BIAS_CLAMP)), n, k
+
+    def key_at(self, lat: float, lon: float, exclude: int | None = None):
+        """-> (ratio, region key) by the 1° → 2° → domain hierarchy; (None, None) if none."""
+        base = np.ones(len(self.lat), dtype=bool)
+        if exclude is not None:
+            base[exclude] = False
+        for deg in REGION_DEGREES:
+            la0, lo0 = np.floor(lat / deg) * deg, np.floor(lon / deg) * deg
+            sel = base & (self.lat >= la0) & (self.lat < la0 + deg) & (self.lon >= lo0) & (self.lon < lo0 + deg)
+            ratio, _, _ = self._region(sel)
+            if ratio is not None:
+                return ratio, f"{deg}deg:{la0:g}_{lo0:g}"
+        ratio, _, _ = self._region(base)
+        return (ratio, "domain") if ratio is not None else (None, None)
+
+    def ratio_at(self, lat: float, lon: float, exclude: int | None = None) -> tuple[float, str | None]:
+        """Ratio to apply (1.0 when none, or when the region failed the check) and its region."""
+        ratio, key = self.key_at(lat, lon, exclude)
+        if ratio is None or key in self.disabled:
+            return 1.0, key
+        return ratio, key
+
+    def regions(self) -> dict:
+        """Every 1°/2° box with gauges -> {ratio, pairs, gauges} (None ratio = too few pairs)."""
+        out = {}
+        for deg in REGION_DEGREES:
+            boxes = {(np.floor(a / deg) * deg, np.floor(b / deg) * deg) for a, b in zip(self.lat, self.lon)}
+            for la0, lo0 in sorted(boxes):
+                sel = (self.lat >= la0) & (self.lat < la0 + deg) & (self.lon >= lo0) & (self.lon < lo0 + deg)
+                ratio, n, k = self._region(sel)
+                if n:
+                    out[f"{deg}deg:{la0:g}_{lo0:g}"] = {"ratio": None if ratio is None else round(ratio, 3),
+                                                        "pairs": n, "gauges": k}
+        ratio, n, k = self._region(np.ones(len(self.lat), dtype=bool))
+        out["domain"] = {"ratio": None if ratio is None else round(ratio, 3), "pairs": n, "gauges": k}
+        return out
+
+
+def idw(dist_km: np.ndarray, vals: np.ndarray, radius: float = FILL_IDW_KM, min_n: int = FILL_MIN_GAUGES,
+        nearest: float = FILL_NEAREST_KM) -> np.ndarray:
+    """Gauge-only estimate at targets. dist (nt, ns) km; vals (ns, nh) mm with NaN -> (nt, nh).
+
+    Per hour: inverse-distance (power 2) of the gauges valid within `radius` if there are ≥ `min_n`;
+    else the nearest valid gauge within `nearest`; else NaN. Never extrapolates further.
+    """
+    nt, nh = dist_km.shape[0], vals.shape[1]
+    out = np.full((nt, nh), np.nan, dtype=np.float32)
+    ok = ~np.isnan(vals)
+    for i in range(nt):
+        nb = np.nonzero(dist_km[i] <= radius)[0]
+        if not len(nb):
+            continue
+        d = np.maximum(dist_km[i, nb], 0.5)
+        w = (1.0 / d ** 2)[:, None] * ok[nb]
+        n_ok = ok[nb].sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            est = (w * np.nan_to_num(vals[nb])).sum(axis=0) / w.sum(axis=0)
+        res = np.where(n_ok >= min_n, est, np.nan)
+        # nearest fallback: the closest gauge valid that hour, within `nearest`
+        order = nb[np.argsort(dist_km[i, nb])]
+        near = order[dist_km[i, order] <= nearest]
+        fill = np.isnan(res)
+        for j in near:
+            take = fill & ok[j]
+            res[take] = vals[j, take]
+            fill &= ~take
+            if not fill.any():
+                break
+        out[i] = res
+    return out
+
+
+def loo_metrics(obs: np.ndarray, preds: dict[str, np.ndarray], groups: np.ndarray | None = None) -> dict:
+    """MAE, bias (mean error and Σpred/Σobs) and correlation of daily totals, on the cells where
+    every prediction exists. Optional per-group breakdown."""
+    ok = ~np.isnan(obs)
+    for p in preds.values():
+        ok &= ~np.isnan(p)
+
+    def stats(mask):
+        o = obs[mask]
+        res = {"n": int(mask.sum()), "obs_mean": round(float(o.mean()), 2) if len(o) else None}
+        for k, p in preds.items():
+            x = p[mask]
+            if len(o) < 3:
+                res[k] = None
+                continue
+            c = float(np.corrcoef(o, x)[0, 1]) if o.std() > 0 and x.std() > 0 else float("nan")
+            res[k] = {"mae": round(float(np.abs(x - o).mean()), 2), "bias": round(float((x - o).mean()), 2),
+                      "ratio": round(float(x.sum() / o.sum()), 2) if o.sum() > 0 else None,
+                      "corr": None if c != c else round(c, 3)}
+        return res
+
+    out = {"all": stats(ok)}
+    if groups is not None:
+        g2 = np.broadcast_to(np.asarray(groups)[:, None], obs.shape) if np.ndim(groups) == 1 else groups
+        out["groups"] = {str(g): stats(ok & (g2 == g)) for g in sorted(set(g2[ok].tolist()))}
+    return out
+
+
+def daily_common(times: np.ndarray, a: np.ndarray, b: np.ndarray, days: list[dt.date],
+                 min_hours: int = LOO_MIN_HOURS) -> tuple[np.ndarray, np.ndarray]:
+    """Local-day totals of `a` and `b` (mm, NaN missing) over the hours valid in both ->
+    (ns, nd) each, NaN when fewer than `min_hours` common hours."""
+    A = np.full((a.shape[0], len(days)), np.nan, dtype=np.float32)
+    B = A.copy()
+    both = ~np.isnan(a) & ~np.isnan(b)
+    for k, d in enumerate(days):
+        t0 = int(dt.datetime.combine(d, dt.time(), tzinfo=TZ).timestamp())
+        t1 = int(dt.datetime.combine(d + dt.timedelta(days=1), dt.time(), tzinfo=TZ).timestamp())
+        sel = (times > t0) & (times <= t1)
+        m = both & sel[None, :]
+        enough = m.sum(axis=1) >= min_hours
+        A[:, k] = np.where(enough, np.where(m, a, 0).sum(axis=1), np.nan)
+        B[:, k] = np.where(enough, np.where(m, b, 0).sum(axis=1), np.nan)
+    return A, B
+
+
+def gauge_check(bias: Bias, G: np.ndarray, R: np.ndarray, times: np.ndarray, usable: np.ndarray) -> tuple[dict, set]:
+    """(c) Leave-one-out on the gauges over local days: each gauge predicted by the raw radar, by
+    the radar corrected with the ratio computed WITHOUT that gauge, and by the other gauges (IDW).
+    -> (metrics, region keys where the corrected radar is worse than the raw one)."""
+    from .sources.aemet import km_matrix
+    if not len(times):
+        return {}, set()
+    last = dt.datetime.fromtimestamp(int(times[-1]), TZ).date()
+    first = dt.datetime.fromtimestamp(int(times[0]), TZ).date()
+    days = [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
+    Gd, Rd = daily_common(times, G, R, days)
+    ns = len(bias.lat)
+    ratio = np.ones(ns)
+    region = np.array([""] * ns, dtype=object)
+    for i in range(ns):
+        if usable[i]:
+            r, key = bias.key_at(float(bias.lat[i]), float(bias.lon[i]), exclude=i)
+            ratio[i], region[i] = (r, key) if r is not None else (1.0, "none")
+    # other gauges: daily totals of the other usable gauges, same hours rule
+    Gonly = np.where(usable[:, None], G, np.nan)
+    d = km_matrix(bias.lat, bias.lon, bias.lat, bias.lon)
+    np.fill_diagonal(d, np.inf)
+    gi = idw(d, Gonly)
+    Gd2, Id = daily_common(times, G, gi, days)
+    obs = np.where(usable[:, None], Gd, np.nan)
+    m = loo_metrics(obs, {"radar_raw": Rd, "radar_corrected": Rd * ratio[:, None]}, groups=region)
+    m["gauges_idw"] = loo_metrics(np.where(usable[:, None], Gd2, np.nan), {"gauges_idw": Id})["all"]
+    worse = set()
+    for key, s in m.get("groups", {}).items():
+        if key in ("none", "") or s.get("radar_raw") is None or s["n"] < 5:
+            continue
+        if s["radar_corrected"]["mae"] > s["radar_raw"]["mae"]:
+            worse.add(key)
+    return m, worse
+
+
+def merge_gauges(st: Store, v: np.ndarray, covered: np.ndarray, gs, now_ts: int | None = None) -> dict:
+    """Combine the radar series with the AEMET gauges. -> dict with
+    v (corrected copy), covered (radar or gauges), src (per point), fill (point index -> series),
+    report. Points outside the gauges' reach are left exactly as they were."""
+    from .sources.aemet import km_matrix, suspect_stations
+    npts = len(st.points)
+    src = np.array([GAUGE_SOURCE_RADAR] * npts, dtype=object)
+    out = {"v": v, "covered": covered, "src": src, "report": {"gauges": 0}}
+    if gs is None or not len(gs.ids) or not len(st.times):
+        return out
+    end = int(st.times[-1])
+    win = (gs.times > end - BIAS_DAYS * 86400) & (gs.times <= end)
+    times = gs.times[win]
+    G = gs.mm()[:, win]
+    R = radar_at_gauges(st, v, gs.lat, gs.lon, times)
+    suspect = suspect_stations(gs.lat, gs.lon, G)
+    usable = ~suspect & (~np.isnan(G)).any(axis=1)
+    bias = Bias.from_pairs(gs.lat, gs.lon, G, R, usable=usable)
+    check, worse = gauge_check(bias, G, R, times, usable)
+    bias.disabled = frozenset(worse)
+    contrib = usable & (bias.n > 0)
+
+    # (a) bias correction of the covered points near gauges
+    lat = np.array([_ll_of(p)[0] for p in st.points])
+    lon = np.array([_ll_of(p)[1] for p in st.points])
+    vv = v.copy()
+    applied = {}
+    if contrib.any():
+        d_c = np.concatenate([km_matrix(lat[k:k + 2000], lon[k:k + 2000], gs.lat[contrib], gs.lon[contrib]).min(axis=1)
+                              for k in range(0, npts, 2000)])   # chunks: ~20 MB at a time
+        cache = {}
+        for i in np.nonzero(covered & (d_c <= APPLY_KM))[0]:
+            box = (np.floor(lat[i]), np.floor(lon[i]))
+            if box not in cache:
+                cache[box] = bias.ratio_at(lat[i] + 1e-6, lon[i] + 1e-6)
+            r, key = cache[box]
+            if r != 1.0:
+                vv[i] = np.where(v[i] >= 0, np.rint(v[i] * r), MISSING)
+                src[i] = GAUGE_SOURCE_MIXED
+                applied[key] = applied.get(key, 0) + 1
+
+    # (b) gauge-only estimate where the radar is not reliable
+    cov = covered.copy()
+    fill = {}
+    ok_g = usable
+    cand = np.nonzero(~covered)[0]
+    if len(cand) and ok_g.any():
+        d = km_matrix(lat[cand], lon[cand], gs.lat[ok_g], gs.lon[ok_g])
+        near = (d <= FILL_IDW_KM).any(axis=1)
+        cand, d = cand[near], d[near]
+        if len(cand):
+            Gall = on_times(gs.times, gs.mm()[ok_g], st.times)
+            est = idw(d, Gall)
+            iv = np.where(np.isnan(est), MISSING, np.rint(est * 100)).astype(np.int32)
+            gcov = gauge_coverage(st.times, iv, gs.times)
+            for k, i in enumerate(cand):
+                if gcov[k]:
+                    fill[int(i)] = iv[k]
+                    vv[i] = iv[k]
+                    cov[i] = True
+                    src[i] = GAUGE_SOURCE_GAUGES
+    out.update(v=vv, covered=cov, src=src, fill=fill)
+    out["report"] = {
+        "gauges": int(len(gs.ids)), "usable": int(usable.sum()), "suspect": int(suspect.sum()),
+        "with_wet_pairs": int(contrib.sum()), "hours": int(len(times)),
+        "corrected_points": int((src == GAUGE_SOURCE_MIXED).sum()), "filled_points": len(fill),
+        "regions_applied": applied, "regions_disabled": sorted(worse),
+        "ratios": {k: r for k, r in bias.regions().items() if r["ratio"] is not None},
+        "check": check.get("all"), "check_gauges_idw": check.get("gauges_idw"),
+    }
+    out["bias"] = bias
+    return out
+
+
+def gauge_coverage(times: np.ndarray, v: np.ndarray, gauge_times: np.ndarray) -> np.ndarray:
+    """(npts,) bool for gauge-only series: ≥ COVER_FRAC valid over the last COVER_DAYS, counting
+    only the hours the gauge store holds with a normal share of valid points (fetch gaps and
+    network outages leave holes in `h`/`d` but blame nobody)."""
+    if not len(times) or not v.shape[0]:
+        return np.zeros(v.shape[0], dtype=bool)
+    sel = (times > times[-1] - COVER_DAYS * 86400) & np.isin(times, gauge_times)
+    if not sel.any():
+        return np.zeros(v.shape[0], dtype=bool)
+    ok = v[:, sel] >= 0
+    share = ok.mean(axis=0)
+    pos = share[share > 0]
+    if not len(pos):
+        return np.zeros(v.shape[0], dtype=bool)
+    healthy = share >= HEALTHY_FRAC * np.median(pos)
+    return ok[:, healthy].mean(axis=1) >= COVER_FRAC
+
+
 def publish(st: Store, tiles: list[Tile], site: str, only: set[str] | None = None,
-            now: dt.datetime | None = None) -> dict:
-    """Write `obs/{tile}.json` for every tile with a published point. Returns a summary."""
+            now: dt.datetime | None = None, gauges=None) -> dict:
+    """Write `obs/{tile}.json` for every tile with a published point. Returns a summary.
+
+    `gauges`: an ``aemet.GaugeStore`` (or None: radar only, the files are exactly as before)."""
     now = now or dt.datetime.now(dt.timezone.utc)
     if not len(st.times):
         return {"files": 0, "obs_until": None}
     v, covered, clutter = final_series(st)
+    radar_covered = covered
+    merged = merge_gauges(st, v, covered, gauges) if gauges is not None else None
+    if merged is not None:
+        v, covered, src = merged["v"], merged["covered"], merged["src"]
+    else:
+        src = None
     obs_until = int(st.times[-1])
     hours = obs_until - H * np.arange(N_HOURS_OUT - 1, -1, -1)
     pos = np.searchsorted(st.times, hours)
@@ -333,10 +679,12 @@ def publish(st: Store, tiles: list[Tile], site: str, only: set[str] | None = Non
     out = Path(site) / "obs"
     out.mkdir(parents=True, exist_ok=True)
     gen = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    n_files = n_pub = n_cov = 0
+    n_files = n_pub = n_cov = n_radar = 0
+    n_src = {}
     sizes = []
     for tile in tiles:
         pts = []
+        uses_gauges = False
         for pid in tile.point_ids():
             if only is not None and pid not in only:
                 pts.append(None)
@@ -347,20 +695,33 @@ def publish(st: Store, tiles: list[Tile], site: str, only: set[str] | None = Non
                 pts.append({"covered": False})
                 continue
             n_cov += 1
-            pts.append({"covered": True, "h": _tenths(hv[i]), "d": _tenths(dv[i])})
+            n_radar += int(radar_covered[i])
+            pt = {"covered": True, "h": _tenths(hv[i]), "d": _tenths(dv[i])}
+            if src is not None:
+                pt["src"] = src[i]
+                n_src[src[i]] = n_src.get(src[i], 0) + 1
+                uses_gauges |= src[i] != GAUGE_SOURCE_RADAR
+            pts.append(pt)
         if all(p is None for p in pts):
             continue
         doc = {"v": config.SCHEMA_VERSION, "tile": tile.id, "generated": gen, "source": SOURCE,
                "attribution": config.OPERA_ATTRIBUTION, "obs_until": obs_until,
                "d_last": d_last.isoformat(), "p": pts}
+        if uses_gauges:
+            doc["gauge_attribution"] = config.AEMET_ATTRIBUTION
         path = out / f"{tile.id}.json"
         with open(path, "w") as fh:
             json.dump(doc, fh, separators=(",", ":"))
         sizes.append(path.stat().st_size)
         n_files += 1
-    return {"files": n_files, "points": n_pub, "covered": n_cov, "clutter": int(clutter.sum()),
+    rep = {"files": n_files, "points": n_pub, "covered": n_cov, "clutter": int(clutter.sum()),
             "obs_until": obs_until, "d_last": d_last.isoformat(), "hours_stored": int(len(st.times)),
             "kb_total": round(sum(sizes) / 1024, 1), "kb_median": round(float(np.median(sizes)) / 1024, 2) if sizes else 0}
+    if merged is not None:
+        rep["covered_radar"] = n_radar
+        rep["src"] = n_src
+        rep["gauges"] = merged["report"]
+    return rep
 
 
 # ------------------------------------------------------------------ download + sample
@@ -445,10 +806,48 @@ def update(state_dir: str, tiles: list[Tile], now: dt.datetime | None = None,
     return st, rep
 
 
+def update_gauges(state_dir: str, now: dt.datetime, client=None) -> tuple[object | None, dict]:
+    """Fetch the AEMET hourly observations, merge them into ``state/obs/gauges.npz``, prune, save.
+
+    -> (store, report). Best effort: without a key, or if AEMET fails, (None, report) and the
+    caller publishes radar only, exactly as before.
+    """
+    from .sources import aemet
+    t0 = time.time()
+    if client is None:
+        key = aemet.api_key()
+        if not key:
+            return None, {"ok": False, "detail": "no AEMET_API_KEY: radar only"}
+        client = aemet.Client(key)
+    path = gauge_store_path(state_dir)
+    gs = aemet.GaugeStore.load(path)
+    # Hours kept by the 3-hourly collector (workflow «Gauges»), restored next to the store by Daily.
+    collector = os.path.join(os.path.dirname(path), "gauges_collector.npz")
+    collected = gs.merge_store(aemet.GaugeStore.load(collector)) if os.path.exists(collector) else 0
+    try:
+        h = aemet.fetch_hourly(client)
+    except Exception as e:  # noqa: BLE001 — AEMET down or rate limited: radar only this run
+        log.warning("obs: AEMET failed (%s), radar only", str(e)[:120])
+        return None, {"ok": False, "detail": str(e)[:200], "requests": client.requests}
+    filled = gs.merge(h)
+    pruned = gs.prune(int(now.timestamp()))
+    gs.save(path)
+    rep = {"ok": True, "requests": client.requests, "seconds": round(time.time() - t0, 1),
+           "fetched_hours": int(len(h.times)), "filled": filled, "from_collector": collected, "pruned_hours": pruned,
+           "stored_hours": int(len(gs.times)), "stations": int(len(gs.ids)), "qc": h.stats}
+    if len(h.times):
+        rep["fetched_from"] = int(h.times[0])
+        rep["fetched_until"] = int(h.times[-1])
+    return gs, rep
+
+
 def run(state_dir: str, site: str, tiles: list[Tile], only: set[str] | None = None,
-        now: dt.datetime | None = None, **kw) -> dict:
+        now: dt.datetime | None = None, gauges: bool = True, gauge_client=None, **kw) -> dict:
     """Update and publish. If the download fails, the stored hours are still published (the site
-    is rebuilt from scratch on every run). `ok` = files written and data at most 6 h old."""
+    is rebuilt from scratch on every run). `ok` = files written and data at most 6 h old.
+
+    With `gauges` (default) the AEMET rain gauges are fetched and merged (best effort): the result
+    is in ``rep["gauges"]``; any failure there leaves the radar-only output of before."""
     now = now or dt.datetime.now(dt.timezone.utc)
     try:
         st, rep = update(state_dir, tiles, now=now, **kw)
@@ -456,7 +855,24 @@ def run(state_dir: str, site: str, tiles: list[Tile], only: set[str] | None = No
         log.exception("obs: update failed, publishing the stored hours")
         st = Store.load(store_path(state_dir), sampled_points(tiles)[0])
         rep = {"error": str(e)[:200]}
-    rep.update(publish(st, tiles, site, only=only, now=now))
+    gs, grep = (None, {"ok": False, "detail": "disabled"})
+    if gauges:
+        try:
+            gs, grep = update_gauges(state_dir, now, client=gauge_client)
+        except Exception as e:  # noqa: BLE001
+            log.exception("obs: gauges failed, radar only")
+            gs, grep = None, {"ok": False, "detail": str(e)[:200]}
+    try:
+        pub = publish(st, tiles, site, only=only, now=now, gauges=gs)
+    except Exception as e:  # noqa: BLE001 — a merge bug must not cost the radar output
+        if gs is None:
+            raise
+        log.exception("obs: gauge merge failed, publishing radar only")
+        grep = {**grep, "ok": False, "detail": f"merge failed: {str(e)[:150]}"}
+        pub = publish(st, tiles, site, only=only, now=now)
+    grep.update(pub.pop("gauges", {}))
+    rep.update(pub)
+    rep["gauges"] = grep
     until = rep.get("obs_until")
     rep["ok"] = bool(rep.get("files")) and until is not None and now.timestamp() - until <= 6 * H
     return rep
@@ -470,6 +886,9 @@ def main(argv=None) -> int:
     ap.add_argument("--tiles", default="")
     ap.add_argument("--backfill-hours", type=int, default=BACKFILL_HOURS)
     ap.add_argument("--max-minutes", type=float, default=60)
+    ap.add_argument("--no-gauges", action="store_true", help="radar only (no AEMET)")
+    ap.add_argument("--validate-days", type=int, default=0,
+                    help="also check radar vs AEMET daily gauge totals over the last N days (validation)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     tiles = [Tile.from_id(t) for t in a.tiles.split(",")] if a.tiles else load_tiles()
@@ -478,8 +897,11 @@ def main(argv=None) -> int:
     zmap = assign(tiles, load_zones())          # published points, as in daily.py
     land = {pid for tl in tiles for pid, z in zip(tl.point_ids(), zmap[tl.id]) if z}
     rep = run(a.state, a.site, tiles, only=land, backfill_hours=a.backfill_hours,
-              max_seconds=a.max_minutes * 60)
-    print(json.dumps(rep, indent=1))
+              max_seconds=a.max_minutes * 60, gauges=not a.no_gauges)
+    print(json.dumps(rep, indent=1, default=str))
+    if a.validate_days:
+        from .gauge_validation import validate
+        print(json.dumps(validate(a.state, a.validate_days), indent=1, default=str))
     return 0
 
 

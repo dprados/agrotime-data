@@ -62,6 +62,19 @@ jobs:
             echo "no state backup yet"
           fi
 
+      - name: Restore gauges store (3-hourly collector)
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: gstate
+          key: gauges-${{ github.run_id }}
+          restore-keys: gauges-
+
+      - name: Hand the collector's hours to the build
+        run: |
+          mkdir -p state/obs
+          if [ -f gstate/gauges.npz ]; then cp gstate/gauges.npz state/obs/gauges_collector.npz; fi
+
       - name: Build
         env:
           CK_CONTAINER: ${{ vars.CK_CONTAINER }}
@@ -69,6 +82,7 @@ jobs:
           CK_OMIT_FIELDS: ${{ vars.CK_OMIT_FIELDS }}
           CK_KEY_ID: ${{ secrets.CK_KEY_ID }}
           CK_KEY_PEM: ${{ secrets.CK_KEY_PEM }}
+          AEMET_API_KEY: ${{ secrets.AEMET_API_KEY }}
         run: |
           PUSH_FLAG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.push }}" != "true" ]; then PUSH_FLAG="--no-push"; fi
@@ -83,7 +97,7 @@ jobs:
           <p>Open data for the Agrotime app. See <a href="v1/index/meta.json">v1/index/meta.json</a>.
           Sources: ECMWF (CC BY 4.0), Deutscher Wetterdienst (CC BY 4.0), Météo-France (Licence Ouverte 2.0),
           Copernicus Climate Change Service ERA5 (CC BY 4.0), ISRIC SoilGrids (CC BY 4.0), EUMETNET OPERA radar (CC BY 4.0),
-          EUMETNET MeteoAlarm geocodes.</p>
+          EUMETNET MeteoAlarm geocodes, rain gauges: Fuente: AEMET.</p>
           HTML
 
       - name: Validate

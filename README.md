@@ -20,6 +20,9 @@ backup as the asset of the `state` release.
 - Copernicus Climate Change Service, ERA5 (ARCO-ERA5 on Google Cloud) — CC BY 4.0
 - ISRIC SoilGrids 2.0 — CC BY 4.0
 - EUMETNET OPERA radar composites (hourly `ACRR`) — CC BY 4.0 («Radar: EUMETNET OPERA (CC BY 4.0)»)
+- AEMET OpenData automatic stations (hourly rain gauges, Spain) — AEMET legal notice: reuse allowed,
+  commercial or not; value-added services must say «Fuente: AEMET» and must not imply AEMET endorses them.
+  Needs a free API key: secret `AEMET_API_KEY` (locally also `AEMET_API_KEY_FILE=<path>`); without it, radar only.
 - MeteoAlarm geocodes (EUMETNET). Warnings are **not** republished here: the app reads MeteoAlarm live, as its terms require.
 
 ## Run locally
@@ -64,3 +67,53 @@ hours is published as the neighbourhood median. **Coverage:** ≥ 90 % valid hou
 127 s, peak RSS 380 MB, state 2.1 MB. Output: 543 files, 1.6 MB (median 2 KB, max 6.3 KB; gzip
 median 0.3 KB). Covered: 5 684 of 7 234 published Iberian points (79 %); 0 in Italy, Canarias,
 Madeira and Azores.
+
+### Rain gauges (AEMET) — `sources/aemet.py`, merge in `observed.py`
+Why: the radar alone gave 58 % of the model rain in Iberia (no ground truth) and ~21 % of the
+Iberian points are `covered: false` at times (e.g. around Valladolid). AEMET's automatic stations
+are the ground truth we can get for free.
+
+**Fetch (each run, 2 requests):** `GET /api/observacion/convencional/todas` (two-step: the answer
+holds a `datos` URL, fetched without the key; JSON in ISO-8859-15). Hourly records of all stations
+for the last 12 h (Swagger: «de las últimas 12 horas»). `prec` = mm in the 60 min before `fint`,
+`fint` = UTC end of the hour, so it lines up with the OPERA hours. 429/5xx/timeouts: exponential
+back-off (10, 20, 40… s, honouring `Retry-After`), 5 tries. Stored in `state/obs/gauges.npz`
+(ids, lat, lon, hour ends, int16 0.01 mm, −1 missing), 32 days, stored values win over re-fetches.
+**Gaps:** with the runs at ~10:17 and ~22:17 UTC and a 12 h window, a late cron leaves hours
+missing; they stay missing (null in `h`, day null if < 22 h), never invented.
+
+**QC:** per value: negative or > 100 mm/h → missing; the same value ≥ 0.3 mm for ≥ 6 consecutive
+hours → missing (stuck); conflicting duplicates of a station-hour → missing. Per station over the
+window (`suspect_stations`), against the hourly median of ≥ 2 neighbours ≤ 25 km: blocked (the
+neighbours got ≥ 10 mm, it < 10 %) or spurious (≥ 10 mm and > 5 × the neighbours + 10 mm) →
+not used at all. The feed has no quality flags.
+
+**(a) Mean-field bias.** Pairs = hours of the last `BIAS_DAYS` = 14 with gauge and radar valid and
+either ≥ 0.2 mm; the radar at a gauge is the published series of its nearest grid point (3 × 3-pixel
+median, ≤ 0.05° away: what the app shows for a parcel there). Per region, ratio = Σgauge / Σradar
+over the pairs, leaving out gauges whose own ratio is > 4 × off the regional median, with ≥ 30 wet
+pairs from ≥ 3 gauges and ≥ 5 mm of radar; clamped to [0.5, 3]. Region: the 1° box of the point,
+else its aligned 2° box, else all the gauges. Applied as a factor to every hour of the covered points
+within 50 km of a gauge that went into it (`src: "radar+gauges"`); Portugal inland, Italy and the
+islands stay raw. *Why 14 days and 1°:* the radar bias depends on the distance to the radar and the
+rain type, so it is regional and changes over weeks, not hours; a 1° box (~110 × 85 km) holds ~5–8
+AEMET stations, and 14 days is the shortest window that, in a normal fortnight with 2–4 rain days,
+gives ≥ 30 wet hourly pairs there (7 days often does not). Too few → the 2° box → the network.
+
+**(c) Guard.** Every run, leave-one-out on the gauges over local days (≥ 12 common hours): each
+gauge is predicted by the raw radar and by the radar × the ratio computed **without** it. If in a
+region the corrected MAE is higher than the raw one, that region keeps the raw radar
+(`regions_disabled` in the report).
+
+**(b) Points without reliable radar** (`covered: false` by the radar rule), hour by hour: IDW
+(power 2) of the gauges valid that hour within 25 km if there are ≥ 2, else the nearest valid gauge
+within 10 km, else missing. Covered if ≥ 90 % of the hours the gauge store holds (with a normal share
+of valid points) over the last 14 days have a value (`src: "gauges"`). Canarias, Ceuta and Melilla get
+observed rain this way.
+
+**Failure modes:** no key or AEMET failing → radar-only output as before (`meta.sources.gauges.ok =
+false` with the reason); a bug in the merge → radar only too (logged). Cost: ~1–2 s and ~20 MB.
+
+Validation against the AEMET **daily** climatological values (07–07 UTC, independent of the hourly
+feed, 28 days): `python -m agrotime_pipeline.observed --validate-days 28` (module `gauge_validation.py`).
+

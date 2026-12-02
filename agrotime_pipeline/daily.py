@@ -8,6 +8,7 @@ State (`--state`, kept between runs with actions/cache and recoverable from the 
   state/ifs_hourly.npz            first 30 h of the last 00z run (becomes "yesterday" tomorrow)
   state/alerts.json               push ledger (written by alerts.py)
   state/obs/hourly.npz            observed radar rain per point, last 32 days (observed.py)
+  state/obs/gauges.npz            AEMET hourly rain gauges, last 32 days (observed.py, sources/aemet.py)
 """
 from __future__ import annotations
 
@@ -182,10 +183,17 @@ def main(argv=None) -> int:
                            max_seconds=a.observed_minutes * 60)
         report["observed"] = rep
         meta["obs_until"] = rep.get("obs_until")
+        g = rep.pop("gauges", {})
         meta["sources"]["observed"] = {"ok": rep["ok"], "detail": json.dumps(rep)[:300]}
+        # AEMET rain gauges (best effort inside observed.run: no key or an API failure = radar only).
+        meta["sources"]["gauges"] = {"ok": bool(g.get("ok")), "detail": json.dumps(
+            {k: g.get(k) for k in ("detail", "requests", "seconds", "stations", "stored_hours", "usable",
+                                   "corrected_points", "filled_points", "regions_disabled") if k in g})[:300]}
+        report["observed_gauges"] = g
     except Exception as e:  # noqa: BLE001
         log.exception("observed rain failed")
         meta["sources"]["observed"] = {"ok": False, "detail": str(e)[:300]}
+        meta["sources"]["gauges"] = {"ok": False, "detail": "observed rain failed"}
 
     # 3. Official warnings and 4. push alerts: wired in by integrate_alerts() once available.
     try:
