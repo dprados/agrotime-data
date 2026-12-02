@@ -71,6 +71,52 @@ def write_zones(site: str, zmap: dict) -> None:
         json.dump({"v": config.SCHEMA_VERSION, "zones": names}, fh, separators=(",", ":"), ensure_ascii=False)
 
 
+def memory_guard(limit_gb: float = 12.0, every_s: float = 30.0) -> None:
+    """Log RSS and free memory every `every_s`; above `limit_gb` dump all stacks and exit.
+
+    A GitHub runner that runs out of memory dies without logs ("lost communication with the
+    server"); exiting ourselves first keeps the log and says where it happened. Linux only.
+    """
+    import faulthandler
+    import threading
+
+    def rss_gb() -> float:
+        try:
+            with open("/proc/self/status") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) / 1e6
+        except OSError:
+            pass
+        return 0.0
+
+    def avail_gb() -> float:
+        try:
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 1e6
+        except OSError:
+            pass
+        return -1.0
+
+    def loop():
+        peak = 0.0
+        while True:
+            r = rss_gb()
+            peak = max(peak, r)
+            log.info("mem: rss %.2f GB (peak %.2f), available %.2f GB", r, peak, avail_gb())
+            if r > limit_gb or 0 <= avail_gb() < 0.8:
+                log.error("mem: limit reached (rss %.2f GB); dumping stacks and exiting", r)
+                faulthandler.dump_traceback(all_threads=True)
+                sys.stderr.flush()
+                os._exit(70)
+            time.sleep(every_s)
+
+    if os.path.exists("/proc/self/status"):
+        threading.Thread(target=loop, daemon=True, name="memory-guard").start()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", default="site/v1")
@@ -80,6 +126,7 @@ def main(argv=None) -> int:
     ap.add_argument("--history-minutes", type=float, default=20)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    memory_guard()
     tiles = [Tile.from_id(t) for t in a.tiles.split(",")] if a.tiles else load_tiles()
     now = dt.datetime.now(dt.timezone.utc)
     today = now.astimezone(TZ).date()

@@ -2,8 +2,9 @@ name: Daily
 
 on:
   schedule:
-    - cron: "5 10 * * *"   # ECMWF 00z 0.1° complete ~09:35 UTC; ICON-EU 06z and AROME 06z ready
-    - cron: "5 22 * * *"   # ECMWF 12z (~21:35 UTC)
+    # Off the :00/:05 rush (GitHub delays or drops busy-minute schedules).
+    - cron: "17 10 * * *"  # ECMWF 00z 0.1° complete ~09:35 UTC; ICON-EU 06z and AROME 06z ready
+    - cron: "17 22 * * *"  # ECMWF 12z (~21:35 UTC)
   workflow_dispatch:
     inputs:
       push:
@@ -71,7 +72,8 @@ jobs:
         run: |
           PUSH_FLAG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.push }}" != "true" ]; then PUSH_FLAG="--no-push"; fi
-          python -m agrotime_pipeline.daily --site site/v1 --state state $PUSH_FLAG
+          df -h / | tail -1; free -m | head -2
+          python -X faulthandler -m agrotime_pipeline.daily --site site/v1 --state state $PUSH_FLAG
 
       - name: Static files
         run: |
