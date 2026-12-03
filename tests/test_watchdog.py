@@ -27,3 +27,9 @@ def test_history_obs_and_sources():
                    sources={"alerts": {"ok": False, "detail": "AUTH"}, "ecmwf": {"ok": True}}), NOW)
     assert set(p) == {"history", "observed-stale", "source:alerts"}
     assert "Avisos push" in p["source:alerts"]
+
+
+def test_aemet_key_expiry_warning():
+    assert "aemet-key" not in check(meta(aemet_key_expires="2027-03-12"), NOW)
+    p = check(meta(aemet_key_expires="2026-12-20"), NOW)
+    assert "aemet-key" in p and "2026-12-20" in p["aemet-key"]

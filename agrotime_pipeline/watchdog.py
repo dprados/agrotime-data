@@ -24,6 +24,7 @@ META_URL = "https://dprados.github.io/agrotime-data/v1/index/meta.json"
 STALE_HOURS = 26      # two runs a day: one missed run is tolerated, two are not
 HISTORY_DAYS = 9      # ERA5T lag (~6 days) + margin
 OBS_HOURS = 36        # radar backfills 30 days, but the app treats >36 h as unavailable
+KEY_WARN_DAYS = 21    # AEMET OpenData keys last ~3 months: ask for a new one 3 weeks ahead
 TITLE = "[watchdog] "
 
 SOURCE_NAMES = {
@@ -59,6 +60,15 @@ def check(meta: dict, now: dt.datetime) -> dict[str, str]:
         age_h = (now.timestamp() - float(ou)) / 3600
         if age_h > OBS_HOURS:
             out["observed-stale"] = f"La lluvia observada (radar) se quedó hace {age_h:.0f} h."
+    ke = meta.get("aemet_key_expires")
+    if ke:
+        left = (dt.date.fromisoformat(ke) - now.date()).days
+        if left <= KEY_WARN_DAYS:
+            out["aemet-key"] = (f"La clave de AEMET OpenData caduca el {ke} ({max(left, 0)} días). Pide una nueva en "
+                                "https://opendata.aemet.es/centrodedescargas/altaUsuario, guárdala con "
+                                "`pbpaste | tr -d '[:space:]' > TodaysApp/aemet_api_key.txt` y actualiza el secreto: "
+                                "`gh secret set AEMET_API_KEY -R dprados/agrotime-data < TodaysApp/aemet_api_key.txt`. "
+                                "Sin clave la app sigue con radar solo.")
     for name, s in (meta.get("sources") or {}).items():
         if isinstance(s, dict) and s.get("ok") is False:
             out[f"source:{name}"] = f"{SOURCE_NAMES.get(name, name)} falla: {str(s.get('detail'))[:300]}"

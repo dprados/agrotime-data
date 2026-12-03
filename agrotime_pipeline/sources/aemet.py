@@ -71,6 +71,21 @@ def api_key() -> str | None:
     return None
 
 
+def key_expiry(key: str | None) -> str | None:
+    """Expiry date (YYYY-MM-DD, UTC) read from the key itself: AEMET keys are JWTs with `exp`.
+    Only the date leaves this function, never the key. None if it can't be read."""
+    if not key or key.count(".") != 2:
+        return None
+    try:
+        import base64
+        part = key.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(part)).get("exp")
+        return dt.datetime.fromtimestamp(int(exp), dt.timezone.utc).date().isoformat() if exp else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class Client:
     """Two-step AEMET client with timeouts, retries and 429 back-off. Counts requests."""
 

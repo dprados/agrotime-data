@@ -374,3 +374,12 @@ def test_merge_store_keeps_stored_values_and_adds_collector_hours():
     assert mm[ix["X"], 1] == 2.0          # new hour from the collector
     assert mm[ix["Y"], 0] == 0.5
     assert filled == 2
+
+
+def test_key_expiry_reads_jwt_exp_only():
+    import base64, json
+    from agrotime_pipeline.sources.aemet import key_expiry
+    body = base64.urlsafe_b64encode(json.dumps({"exp": 1804887480}).encode()).decode().rstrip("=")
+    assert key_expiry(f"eyJhbGciOiJIUzI1NiJ9.{body}.sig") == "2027-03-12"
+    assert key_expiry("not-a-jwt") is None
+    assert key_expiry(None) is None

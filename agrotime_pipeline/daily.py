@@ -186,6 +186,9 @@ def main(argv=None) -> int:
         g = rep.pop("gauges", {})
         meta["sources"]["observed"] = {"ok": rep["ok"], "detail": json.dumps(rep)[:300]}
         # AEMET rain gauges (best effort inside observed.run: no key or an API failure = radar only).
+        # Expiry date of the AEMET key (read from the key, never the key): the watchdog warns 21 days ahead.
+        from .sources import aemet as _aemet
+        meta["aemet_key_expires"] = _aemet.key_expiry(_aemet.api_key())
         meta["sources"]["gauges"] = {"ok": bool(g.get("ok")), "detail": json.dumps(
             {k: g.get(k) for k in ("detail", "requests", "seconds", "stations", "stored_hours", "usable",
                                    "corrected_points", "filled_points", "regions_disabled") if k in g})[:300]}
