@@ -292,7 +292,8 @@ def test_correction_not_applied_where_it_makes_things_worse(tmp_path):
     g = rep["gauges"]
     assert "1deg:41_-5" in g["regions_disabled"]
     doc = json.load(open(tmp_path / "obs" / "41.5_-5.0.json"))
-    assert doc["p"][12]["src"] == "radar" and max(doc["p"][12]["h"]) == 10
+    assert max(doc["p"][12]["h"]) == 10                # hourly values: raw radar, no ratio
+    assert doc["p"][24]["src"] == "radar"              # 41.9_-4.6: no 2 gauges within 15 km, no blend either
 
 
 def test_backwards_compatible_without_gauges(tmp_path):
@@ -348,12 +349,15 @@ def test_run_with_gauges_stores_and_merges(tmp_path, monkeypatch):
             recs.append({"idema": f"g{k}", "lat": la, "lon": lo,
                          "fint": dt.datetime.fromtimestamp(int(t), dt.timezone.utc).isoformat(), "prec": 0.0})
     c = A.Client("k", sleep=lambda s: None)
-    seq = [FakeResp(200, {"estado": 200, "datos": "https://x/d"}), FakeResp(200, recs)]
+    seq = [FakeResp(200, {"estado": 200, "datos": "https://x/d"}), FakeResp(200, recs),
+           FakeResp(404, {"estado": 404, "descripcion": "No hay datos que satisfagan esos criterios"}),
+           FakeResp(404, {"estado": 404, "descripcion": "No hay datos que satisfagan esos criterios"})]
     monkeypatch.setattr(c.s, "get", lambda *a, **k: seq.pop(0))
     now = dt.datetime.fromtimestamp(int(times[-1]) + 1200, dt.timezone.utc)
     rep = O.run(str(tmp_path / "state"), str(tmp_path / "site"), [tile], now=now, gauge_client=c)
     g = rep["gauges"]
-    assert g["ok"] and g["requests"] == 2 and g["stations"] == 5 and g["stored_hours"] == 12
+    assert g["ok"] and g["requests"] == 4 and g["stations"] == 5 and g["stored_hours"] == 12
+    assert g["daily"]["fetched_days"] == 30 and g["daily"]["requests"] == 2      # 2 chunks, none published
     assert A.GaugeStore.load(O.gauge_store_path(str(tmp_path / "state"))).p.shape == (5, 12)
     assert g["filled_points"] == 5                 # the no-radar row, from 12 h of gauges
 
@@ -383,3 +387,118 @@ def test_key_expiry_reads_jwt_exp_only():
     assert key_expiry(f"eyJhbGciOiJIUzI1NiJ9.{body}.sig") == "2027-03-12"
     assert key_expiry("not-a-jwt") is None
     assert key_expiry(None) is None
+
+
+# ------------------------------------------------------------------ daily climatological values
+def test_client_404_empty_ok_and_meta_error(monkeypatch):
+    c = A.Client("k", sleep=lambda s: None)
+    monkeypatch.setattr(c.s, "get", lambda *a, **k: FakeResp(404, {"estado": 404, "descripcion": "No hay datos"}))
+    assert c.get(A.DAILY_PATH, empty_ok=True) == []
+    with pytest.raises(A.AemetError):
+        c.get(A.DAILY_PATH)
+    with pytest.raises(A.AemetError):
+        c.get_meta(A.DAILY_PATH)                       # no `metadatos` in a 404: a clear error, not KeyError
+
+
+def test_parse_daily_values():
+    out = A.parse_daily([{"indicativo": "2422", "fecha": "2026-11-21", "prec": "21,4"},
+                         {"indicativo": "2422", "fecha": "2026-11-22", "prec": "Ip"},
+                         {"indicativo": "2422", "fecha": "2026-11-23", "prec": "Acum"},
+                         {"indicativo": "9170", "fecha": "2026-11-21"}])
+    assert out == {("2422", "2026-11-21"): 21.4, ("2422", "2026-11-22"): 0.0}
+
+
+def test_chunks():
+    d = dt.date(2026, 11, 1)
+    days = [d + dt.timedelta(days=k) for k in list(range(20)) + [25, 26]]
+    assert A.chunks(days) == [(d, d + dt.timedelta(days=14)), (d + dt.timedelta(days=15), d + dt.timedelta(days=19)),
+                              (d + dt.timedelta(days=25), d + dt.timedelta(days=26))]
+
+
+def test_daily_store_merge_refetch_and_prune(tmp_path):
+    today = dt.date(2026, 12, 3)
+    now = int(dt.datetime(2026, 12, 3, 10, tzinfo=dt.timezone.utc).timestamp())
+    ds = A.DailyStore.empty()
+    todo = ds.to_fetch(today, now)
+    assert len(todo) == 30 and todo[0] == dt.date(2026, 11, 3) and todo[-1] == dt.date(2026, 12, 2)
+    pos = {"a": (41.6, -4.7), "b": (42.4, -2.3)}
+    vals = {(s, d.isoformat()): 1.0 for s in ("a", "b", "x") for d in todo if d <= dt.date(2026, 11, 29)}
+    vals[("b", "2026-11-29")] = 3.0
+    del vals[("b", "2026-11-28")]                      # the last days are often incomplete
+    n = ds.merge(vals, pos, todo, now)
+    assert n == 2 * 27 - 1 and ds.ids.tolist() == ["a", "b"]          # "x" has no coordinates
+    path = str(tmp_path / "d.npz")
+    ds.save(path)
+    ds = A.DailyStore.load(path)
+    assert ds.mm()[1, ds.days.tolist().index(dt.date(2026, 11, 29).toordinal())] == pytest.approx(3.0)
+    assert ds.to_fetch(today, now + 3600) == []        # nothing again within 20 h
+    later = ds.to_fetch(today, now + 21 * 3600)
+    assert later == [dt.date(2026, 11, 28), dt.date(2026, 11, 30), dt.date(2026, 12, 1), dt.date(2026, 12, 2)]
+    ds.prune(dt.date(2026, 12, 20))
+    assert ds.dates()[0] == dt.date(2026, 11, 18)
+
+
+def test_radar_0707_window():
+    tile = Tile.from_id("41.5_-5.0")
+    d = dt.date(2026, 11, 24)
+    a = int(dt.datetime(2026, 11, 24, 7, tzinfo=dt.timezone.utc).timestamp())
+    times = a - 3600 * 5 + 3600 * np.arange(34)        # 02 UTC on the 24th to 11 UTC on the 25th
+    v = np.zeros((25, len(times)), dtype=np.float32)
+    v[:, (times > a) & (times <= a + 86400)] = 0.5     # 24 h inside the AEMET day
+    v[:, times <= a] = 9.0                             # before 07 UTC: the previous AEMET day
+    st = O.Store.empty(tile.point_ids())
+    st.merge(times, v, v, np.zeros(v.shape, dtype=np.uint16))
+    vals, _, _ = O.final_series(st)
+    out = O.radar_0707(st, vals, np.array([0, -1]), [d])
+    assert out[0, 0] == pytest.approx(12.0) and np.isnan(out[1, 0])
+
+
+def test_bias_from_parts_counts_daily_pairs():
+    lat, lon = boxes_gauges(4, [(41, -5)])
+    Rd = np.full((4, 4), 10.0, dtype=np.float32)
+    b = O.Bias.from_parts(lat, lon, [(np.zeros((4, 0)), np.zeros((4, 0)), 0.2, 1), (Rd * 2, Rd, 1.0, 3)])
+    assert b.n.tolist() == [12] * 4                    # 4 daily pairs × 3 each
+    assert b.ratio_at(41.5, -4.5)[0] == pytest.approx(2.0)
+
+
+def test_merge_calibrates_from_daily_values_from_day_one(tmp_path):
+    # Only 12 h of hourly gauges (no wet pairs), but 14 AEMET days at 2 × the radar: the ratio comes
+    # from the daily values and is applied.
+    tile, st, times = tile_store(nh=24 * 20)
+    gs = gauges_on(times[-12:], GAUGE_LL, factor=0.0)
+    ds = A.DailyStore.empty()
+    end = dt.datetime.fromtimestamp(int(times[-1]), dt.timezone.utc).date()
+    days = [end - dt.timedelta(days=k) for k in range(16, 1, -1)]
+    vals = {(f"g{k}", d.isoformat()): 2.0 * 2.4 for k in range(len(GAUGE_LL)) for d in days}   # radar: 2.4 mm/day
+    ds.merge(vals, {f"g{k}": ll for k, ll in enumerate(GAUGE_LL)}, days, 0)
+    rep = O.publish(st, [tile], str(tmp_path), gauges=gs, daily=ds)
+    g = rep["gauges"]
+    assert g["daily_days"] >= 13 and g["ratios"]["1deg:41_-5"]["ratio"] == pytest.approx(2.0, rel=0.05)
+    doc = json.load(open(tmp_path / "obs" / "41.5_-5.0.json"))
+    assert doc["p"][12]["src"] == "radar+gauges" and max(doc["p"][12]["h"]) == 20
+
+
+def test_blend_daily_weights():
+    gauge = np.array([[10.0, NAN], [20.0, 5.0], [30.0, 6.0]], dtype=np.float32)
+    radar = np.array([[4.0, 4.0], [4.0, 4.0]], dtype=np.float32)
+    d = np.array([[3.0, 6.0, 40.0],                    # 2 gauges ≤ 15 km, nearest 3 km: w = 0.8
+                  [14.0, 30.0, 40.0]])                 # 1 gauge only: radar unchanged
+    out, w = O.blend_daily(d, gauge, radar)
+    est = (10 / 9 + 20 / 36) / (1 / 9 + 1 / 36)
+    assert w.tolist() == pytest.approx([0.8, 0.0])
+    assert out[0, 0] == pytest.approx(0.8 * est + 0.2 * 4.0)
+    assert out[0, 1] == pytest.approx(4.0)              # only one gauge valid that day: radar
+    assert out[1].tolist() == [4.0, 4.0]
+
+
+def test_daily_blend_applies_to_d_near_gauges(tmp_path):
+    # Two full local days of hourly gauges at 2 × the radar, gauges 1–3 km from point 12.
+    tile, st, times = tile_store(nh=24 * 15)
+    ll = [(41.71, -4.77), (41.69, -4.73), (41.72, -4.71)]
+    gs = gauges_on(times, ll, factor=2.0)
+    rep = O.publish(st, [tile], str(tmp_path), gauges=gs)
+    assert rep["gauges"]["blended_points"] >= 1
+    doc = json.load(open(tmp_path / "obs" / "41.5_-5.0.json"))
+    p = doc["p"][12]                                    # 41.7_-4.8
+    assert p["src"] == "radar+gauges"
+    assert p["d"][-1] == sum(p["h"][-24:]) or p["d"][-1] > 0

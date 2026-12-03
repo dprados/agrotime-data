@@ -27,21 +27,6 @@ DAY_WET_MM = 1.0           # a daily pair counts as wet if gauge or radar ≥ 1 
 DAY_MIN_PAIRS = 10         # ≈ 30 wet hourly pairs
 
 
-def radar_0707(st: O.Store, v: np.ndarray, rows: np.ndarray, days: list[dt.date]) -> np.ndarray:
-    """(ns, nd) radar mm of the 07–07 UTC days at the given store rows (−1 = none), NaN if < 22 h."""
-    out = np.full((len(rows), len(days)), np.nan, dtype=np.float32)
-    for k, d in enumerate(days):
-        a = int(dt.datetime(d.year, d.month, d.day, 7, tzinfo=dt.timezone.utc).timestamp())
-        sel = (st.times > a) & (st.times <= a + 86400)
-        if sel.sum() < 22:
-            continue
-        w = v[np.maximum(rows, 0)][:, sel]
-        ok = w >= 0
-        tot = np.where(ok, w, 0).sum(axis=1) / 100.0
-        out[:, k] = np.where((rows >= 0) & (ok.sum(axis=1) >= 22), tot, np.nan)
-    return out
-
-
 def validate(state_dir: str, n_days: int = 28, client: aemet.Client | None = None) -> dict:
     from .tiles import point_for
     t0 = time.time()
@@ -55,10 +40,11 @@ def validate(state_dir: str, n_days: int = 28, client: aemet.Client | None = Non
     first = max(last - dt.timedelta(days=n_days - 1),
                 dt.datetime.fromtimestamp(int(st.times[0]), dt.timezone.utc).date())
     meta = {}
-    try:
-        m = client.get_meta(aemet.DAILY_PATH.format(a=f"{last}T00:00:00UTC", b=f"{last}T23:59:59UTC"))
+    try:                                  # a published day (the last days are not out yet: 404, no metadatos)
+        m = client.get_meta(aemet.DAILY_PATH.format(a=f"{first}T00:00:00UTC", b=f"{first}T23:59:59UTC"))
         meta = {f.get("id"): f.get("descripcion") for f in m.get("campos", [])
                 if f.get("id") in ("prec", "fecha", "indicativo")}
+        meta["periodicidad"] = m.get("periodicidad")
     except Exception as e:  # noqa: BLE001
         meta = {"error": str(e)[:100]}
     daily: dict = {}
@@ -83,23 +69,19 @@ def validate(state_dir: str, n_days: int = 28, client: aemet.Client | None = Non
             G[si[s], di[d]] = p
     idx = {p: i for i, p in enumerate(st.points)}
     rows = np.array([idx.get(point_for(float(a), float(b)), -1) for a, b in zip(lat, lon)])
-    R = radar_0707(st, v, rows, days)
+    R = O.radar_0707(st, v, rows, days)
     rad_cov = np.array([covered[r] if r >= 0 else False for r in rows])
     suspect = aemet.suspect_stations(lat, lon, G, min_steps=7)
     usable = ~suspect & rad_cov
     bias = O.Bias.from_pairs(lat, lon, G, R, wet_mm=DAY_WET_MM, usable=usable, min_pairs=DAY_MIN_PAIRS)
 
-    # (2) same-window leave-one-out ratio
-    ratio = np.ones(len(ids))
-    region = np.array(["none"] * len(ids), dtype=object)
-    for i in np.nonzero(usable)[0]:
-        r, key = bias.key_at(lat[i], lon[i], exclude=i)
-        if r is not None:
-            ratio[i], region[i] = r, key
+    # (2) same-window leave-one-out ratio, (4) other gauges, (5) daily blend near gauges
+    P = O.loo_predictions(bias, G, R, usable)
+    ratio, region = P["ratio"], P["region"]
     # (3) ratio from the previous n days only, leave-one-out
     prev = {}
     for n in (3, 7, 14):
-        P = np.full(G.shape, np.nan, dtype=np.float32)
+        Pn = np.full(G.shape, np.nan, dtype=np.float32)
         for k in range(len(days)):
             if k < n:
                 continue
@@ -107,14 +89,12 @@ def validate(state_dir: str, n_days: int = 28, client: aemet.Client | None = Non
                                   min_pairs=max(3, DAY_MIN_PAIRS * n // 14))
             for i in np.nonzero(usable & ~np.isnan(R[:, k]))[0]:
                 r, _ = b.key_at(lat[i], lon[i], exclude=i)
-                P[i, k] = R[i, k] * (r if r is not None else 1.0)
-        prev[f"radar_prev{n}d"] = P
-    # (4) other gauges
-    from .sources.aemet import km_matrix
-    d = km_matrix(lat, lon, lat, lon)
-    np.fill_diagonal(d, np.inf)
-    Gu = np.where((~suspect)[:, None], G, np.nan)
-    I = O.idw(d, Gu)
+                Pn[i, k] = R[i, k] * (r if r is not None else 1.0)
+        prev[f"radar_prev{n}d"] = Pn
+    I = P["idw"]
+    dall = aemet.km_matrix(lat, lon, lat, lon)
+    np.fill_diagonal(dall, np.inf)
+    I_all = O.idw(dall, np.where((~suspect)[:, None], G, np.nan))     # any sound gauge, radar or not
     obs = np.where(usable[:, None], G, np.nan)
     first_k = 14                         # compare everything on the days the 14-day variant exists
     sl = slice(first_k, None)
@@ -130,7 +110,12 @@ def validate(state_dir: str, n_days: int = 28, client: aemet.Client | None = Non
         "loo_all_days": O.loo_metrics(obs, {"radar_raw": R, "radar_corrected_loo": R * ratio[:, None]}),
         "gauges_idw_vs_radar": O.loo_metrics(obs, {"gauges_idw": I, "radar_raw": R,
                                                    "radar_corrected_loo": R * ratio[:, None]}),
+        "blend_near_gauges": {"stations_with_w>0": int((P["w"] > 0).sum()),
+                              "w_mean": round(float(P["w"][P["w"] > 0].mean()), 2) if (P["w"] > 0).any() else None,
+                              **O.loo_metrics(np.where((P["w"] > 0)[:, None], obs, np.nan),
+                                              {"radar_raw": R, "radar_corrected": P["corrected"], "blend": P["blend"]},
+                                              groups=region)},
         "gauges_idw_where_no_radar": O.loo_metrics(np.where((~suspect & ~rad_cov)[:, None], G, np.nan),
-                                                   {"gauges_idw": I}),
+                                                   {"gauges_idw": I_all}),
     }
     return res

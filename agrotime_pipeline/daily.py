@@ -9,6 +9,7 @@ State (`--state`, kept between runs with actions/cache and recoverable from the 
   state/alerts.json               push ledger (written by alerts.py)
   state/obs/hourly.npz            observed radar rain per point, last 32 days (observed.py)
   state/obs/gauges.npz            AEMET hourly rain gauges, last 32 days (observed.py, sources/aemet.py)
+  state/obs/gauges_daily.npz      AEMET daily climatological rain (07–07 UTC), last 30 days (ratio calibration)
 """
 from __future__ import annotations
 
@@ -191,7 +192,7 @@ def main(argv=None) -> int:
         meta["aemet_key_expires"] = _aemet.key_expiry(_aemet.api_key())
         meta["sources"]["gauges"] = {"ok": bool(g.get("ok")), "detail": json.dumps(
             {k: g.get(k) for k in ("detail", "requests", "seconds", "stations", "stored_hours", "usable",
-                                   "corrected_points", "filled_points", "regions_disabled") if k in g})[:300]}
+                                   "corrected_points", "blended_points", "filled_points", "daily_days") if k in g})[:300]}
         report["observed_gauges"] = g
     except Exception as e:  # noqa: BLE001
         log.exception("observed rain failed")

@@ -120,8 +120,9 @@ class Client:
             return r
         raise AemetError(f"AEMET: {last} after {self.tries} tries")
 
-    def get(self, path: str) -> list | dict:
-        """Two-step request -> decoded content of ``datos``."""
+    def get(self, path: str, empty_ok: bool = False) -> list | dict:
+        """Two-step request -> decoded content of ``datos``. With `empty_ok`, AEMET's
+        ``estado: 404`` («No hay datos que satisfagan esos criterios») returns []."""
         for attempt in range(self.tries):
             r = self._get(BASE + path, with_key=True)
             try:
@@ -132,14 +133,19 @@ class Client:
             if estado == 429:
                 self.sleep(min(self.backoff_s * (2 ** attempt), 90))
                 continue
+            if estado == 404 and empty_ok:
+                return []
             if estado != 200 or not head.get("datos"):
                 raise AemetError(f"AEMET: estado {estado}: {str(head.get('descripcion', ''))[:120]}")
             return decode(self._get(head["datos"], with_key=False).content)
         raise AemetError("AEMET: rate limited")
 
     def get_meta(self, path: str) -> dict:
-        """The ``metadatos`` document of an endpoint (field descriptions)."""
+        """The ``metadatos`` document of an endpoint (field descriptions). The request must
+        return data: a 404 «no hay datos» (e.g. a day not published yet) has no ``metadatos``."""
         head = self._get(BASE + path, with_key=True).json()
+        if not head.get("metadatos"):
+            raise AemetError(f"AEMET: estado {head.get('estado')}: no metadatos")
         return decode(self._get(head["metadatos"], with_key=False).content)
 
 
@@ -295,6 +301,7 @@ class GaugeStore:
     lon: np.ndarray
     times: np.ndarray
     p: np.ndarray
+    daily: object = None        # the DailyStore loaded alongside (not saved here)
 
     @classmethod
     def empty(cls) -> "GaugeStore":
@@ -392,8 +399,157 @@ def fetch_inventory(client: Client) -> dict[str, tuple[float, float]]:
 
 
 def fetch_daily(client: Client, first: dt.date, last: dt.date) -> dict[tuple[str, str], float]:
+    """Daily totals (07–07 UTC of ``fecha``) of all stations; days not published yet are absent."""
     a, b = f"{first.isoformat()}T00:00:00UTC", f"{last.isoformat()}T23:59:59UTC"
-    return parse_daily(client.get(DAILY_PATH.format(a=a, b=b)))
+    return parse_daily(client.get(DAILY_PATH.format(a=a, b=b), empty_ok=True))
+
+
+# ------------------------------------------------------------------ daily climatological store
+DAILY_DAYS = 30            # days kept and wanted (today − 30 … today − 1)
+DAILY_CHUNK = 15           # days per request
+DAILY_RECENT = 8           # the last 8 days may still be incomplete: refetched (≤ 1 a day) until full
+DAILY_REFETCH_S = 20 * H
+INVENTORY_EVERY_S = 7 * 86400
+
+
+@dataclass
+class DailyStore:
+    """``state/obs/gauges_daily.npz``: AEMET daily climatological rain (07–07 UTC of each day).
+
+    ids, lat, lon (ns,); days (nd,) int32 ordinals, sorted; p (ns, nd) int16 0.01 mm, −1 missing;
+    fetched (nd,) int64 UNIX s of the last fetch of each day; inv_ts = last inventory fetch."""
+    ids: np.ndarray
+    lat: np.ndarray
+    lon: np.ndarray
+    days: np.ndarray
+    p: np.ndarray
+    fetched: np.ndarray
+    inv_ts: int = 0
+
+    @classmethod
+    def empty(cls) -> "DailyStore":
+        return cls(np.zeros(0, dtype=str), np.zeros(0), np.zeros(0), np.zeros(0, dtype=np.int32),
+                   np.zeros((0, 0), dtype=np.int16), np.zeros(0, dtype=np.int64))
+
+    @classmethod
+    def load(cls, path: str) -> "DailyStore":
+        if not os.path.exists(path):
+            return cls.empty()
+        z = np.load(path, allow_pickle=False)
+        return cls(z["ids"].astype(str), z["lat"].astype(float), z["lon"].astype(float),
+                   z["days"].astype(np.int32), z["p"].astype(np.int16), z["fetched"].astype(np.int64),
+                   int(z["inv_ts"]))
+
+    def save(self, path: str) -> None:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, ids=self.ids, lat=self.lat, lon=self.lon, days=self.days, p=self.p,
+                            fetched=self.fetched, inv_ts=np.int64(self.inv_ts))
+        os.replace(tmp, path)
+
+    def mm(self) -> np.ndarray:
+        return np.where(self.p >= 0, self.p / 100.0, np.nan).astype(np.float32)
+
+    def dates(self) -> list[dt.date]:
+        return [dt.date.fromordinal(int(d)) for d in self.days]
+
+    def counts(self) -> np.ndarray:
+        return (self.p >= 0).sum(axis=0) if self.p.size else np.zeros(len(self.days), dtype=int)
+
+    def merge(self, values: dict[tuple[str, str], float], pos: dict[str, tuple[float, float]],
+              days: list[dt.date], now_ts: int) -> int:
+        """Store a fetch of `days`: new values replace stored ones (AEMET revises recent days).
+        Stations without coordinates in `pos` are skipped. -> values stored."""
+        ids = list(self.ids)
+        idx = {s: i for i, s in enumerate(ids)}
+        lat, lon = list(self.lat), list(self.lon)
+        for (sid, _), _v in values.items():
+            if sid not in idx and sid in pos:
+                idx[sid] = len(ids)
+                ids.append(sid)
+                lat.append(pos[sid][0])
+                lon.append(pos[sid][1])
+        alld = np.union1d(self.days, np.array([d.toordinal() for d in days], dtype=np.int32)).astype(np.int32)
+        p = np.full((len(ids), len(alld)), MISSING, dtype=np.int16)
+        fetched = np.zeros(len(alld), dtype=np.int64)
+        if len(self.days):
+            cols = np.searchsorted(alld, self.days)
+            if self.p.size:
+                p[np.ix_(np.arange(len(self.ids)), cols)] = self.p
+            fetched[cols] = self.fetched
+        di = {int(d): k for k, d in enumerate(alld)}
+        for d in days:                       # a refetched day is replaced as a whole
+            p[:, di[d.toordinal()]] = MISSING
+            fetched[di[d.toordinal()]] = now_ts
+        n = 0
+        for (sid, day), v in values.items():
+            k = di.get(dt.date.fromisoformat(day).toordinal())
+            if sid in idx and k is not None:
+                p[idx[sid], k] = to_i16(np.array([v]))[0]
+                n += 1
+        self.ids, self.lat, self.lon = np.array(ids, dtype=str), np.array(lat, float), np.array(lon, float)
+        self.days, self.p, self.fetched = alld, p, fetched
+        return n
+
+    def prune(self, today: dt.date, days: int = DAILY_DAYS + 2) -> None:
+        keep = self.days >= (today - dt.timedelta(days=days)).toordinal()
+        self.days, self.p, self.fetched = self.days[keep], self.p[:, keep], self.fetched[keep]
+
+    def to_fetch(self, today: dt.date, now_ts: int) -> list[dt.date]:
+        """Days of the wanted window that are missing, or recent and incomplete (fewer stations
+        than 90 % of the median of the older days) and not fetched in the last 20 h."""
+        want = [today - dt.timedelta(days=k) for k in range(DAILY_DAYS, 0, -1)]
+        have = {int(d): k for k, d in enumerate(self.days)}
+        cnt = self.counts()
+        old = [cnt[have[d.toordinal()]] for d in want[:-DAILY_RECENT] if d.toordinal() in have]
+        full = 0.9 * float(np.median(old)) if old else float("inf")
+        out = []
+        for d in want:
+            k = have.get(d.toordinal())
+            if k is None:
+                out.append(d)
+                continue
+            if ((today - d).days <= DAILY_RECENT or cnt[k] == 0) and cnt[k] < full \
+                    and now_ts - int(self.fetched[k]) >= DAILY_REFETCH_S:
+                out.append(d)
+        return out
+
+
+def chunks(days: list[dt.date], size: int = DAILY_CHUNK) -> list[tuple[dt.date, dt.date]]:
+    """Contiguous runs of `days`, split into ranges of ≤ `size` days."""
+    out = []
+    for d in sorted(days):
+        if out and (d - out[-1][1]).days == 1 and (d - out[-1][0]).days < size:
+            out[-1] = (out[-1][0], d)
+        else:
+            out.append((d, d))
+    return out
+
+
+def update_daily(path: str, client: Client, today: dt.date, pos: dict[str, tuple[float, float]],
+                 now_ts: int | None = None) -> tuple[DailyStore, dict]:
+    """Fetch the daily totals the store lacks (see ``to_fetch``); coordinates from `pos` (the hourly
+    stations), else the stored ones, else the inventory (≤ once a week). Saves. -> (store, report)."""
+    now_ts = now_ts if now_ts is not None else int(time.time())
+    ds = DailyStore.load(path)
+    ds.prune(today)
+    todo = ds.to_fetch(today, now_ts)
+    r0 = client.requests
+    values: dict = {}
+    for a, b in chunks(todo):
+        values.update(fetch_daily(client, a, b))
+    known = {**{s: (la, lo) for s, la, lo in zip(ds.ids, ds.lat, ds.lon)}, **pos}
+    unknown = {s for s, _ in values if s not in known}
+    if unknown and now_ts - ds.inv_ts >= INVENTORY_EVERY_S:
+        known = {**fetch_inventory(client), **known}
+        ds.inv_ts = now_ts
+    n = ds.merge(values, known, todo, now_ts) if todo else 0
+    ds.save(path)
+    days = ds.dates()
+    return ds, {"fetched_days": len(todo), "values": n, "requests": client.requests - r0,
+                "stations": int(len(ds.ids)), "days": [days[0].isoformat(), days[-1].isoformat()] if days else None,
+                "last_full_day": next((d.isoformat() for d, c in zip(reversed(days), reversed(ds.counts().tolist()))
+                                       if c >= 0.9 * np.median(ds.counts())), None) if days else None}
 
 
 # ------------------------------------------------------------------ geometry and station QC
