@@ -1,7 +1,7 @@
 """Observed rainfall per point from the OPERA radar composites (contract §8: `obs/{tile}.json`).
 
 Each run:
-1. ``update``: downloads the hourly ACRR files of the last ``backfill_hours`` (72 h by default; the
+1. ``update``: downloads the hourly ACRR files of the last ``backfill_hours`` (30 days by default, deduplicated; the
    cache keeps 30 days) that are not stored yet, one at a time, and samples them at our points.
    Only per-point numbers are kept, never a grid: ~0.8 M pixels are read per file and dropped.
 2. ``publish``: applies the persistent-clutter mask and the coverage rule over the stored window and
@@ -74,7 +74,7 @@ COVER_DAYS = 14                # … over the last 14 days …
 HEALTHY_FRAC = 0.7             # … not counting hours when the composite had < 70 % of its usual valid points
 DAY_MIN_HOURS = 22
 RETAIN_DAYS = 32
-BACKFILL_HOURS = 72
+BACKFILL_HOURS = 30 * 24        # the whole window the app shows (30 days) and the gauge calibration needs; deduplicated, so only the first run downloads it all
 N_HOURS_OUT = 48
 N_DAYS_OUT = 30
 SOURCE = "opera-acrr"
