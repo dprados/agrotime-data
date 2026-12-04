@@ -14,7 +14,8 @@ Internal state (per-tile history, alert ledger, last 00z hours, 32 days of hourl
 backup as the asset of the `state` release.
 
 ## Sources and licences
-- ECMWF IFS open data 0.1° — CC BY 4.0
+- ECMWF IFS open data 0.1° — CC BY 4.0. Two mirrors (`config.ECMWF_MIRRORS`: AWS S3, then data.ecmwf.int); if one fails or
+  comes back incomplete mid-download, the build retries the whole run from the next (S3 answered only 503 on 2026-12-03).
 - DWD ICON-EU — CC BY 4.0 («Quelle: Deutscher Wetterdienst»)
 - Météo-France AROME — Licence Ouverte Etalab 2.0 («Source : Météo-France»)
 - Copernicus Climate Change Service, ERA5 (ARCO-ERA5 on Google Cloud) — CC BY 4.0

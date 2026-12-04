@@ -22,15 +22,20 @@ def _url(mirror: str, run: dt.datetime, step: int, ext: str) -> str:
     return f"{mirror}/{d}/{hh}z/ifs/{config.ECMWF_RESOL}/oper/{d}{hh}0000-{step}h-oper-fc-sfc.{ext}"
 
 
-def find_run(now: dt.datetime) -> tuple[dt.datetime, str] | None:
-    """Newest 00z/12z run whose last step (360 h) is published."""
+def find_runs(now: dt.datetime) -> tuple[dt.datetime, list[str]] | None:
+    """Newest 00z/12z run whose last step (360 h) is published, with every mirror that has it (preferred first)."""
     base = now.replace(minute=0, second=0, microsecond=0, hour=12 if now.hour >= 12 else 0)
     for k in range(4):
         run = base - dt.timedelta(hours=12 * k)
-        for m in config.ECMWF_MIRRORS:
-            if http_exists(_url(m, run, 360, "index")):
-                return run, m
+        mirrors = [m for m in config.ECMWF_MIRRORS if http_exists(_url(m, run, 360, "index"))]
+        if mirrors:
+            return run, mirrors
     return None
+
+
+def find_run(now: dt.datetime) -> tuple[dt.datetime, str] | None:
+    found = find_runs(now)
+    return (found[0], found[1][0]) if found else None
 
 
 def parse_index(text: str) -> dict[tuple[str, int | None], tuple[int, int]]:
@@ -57,10 +62,29 @@ def _lookup(idx: dict, param: str, level: int | None):
 def fetch(lats: np.ndarray, lons: np.ndarray, now: dt.datetime, workers: int = 12,
           steps: list[int] | None = None) -> tuple[PointData | None, SourceStatus]:
     t0 = time.time()
-    found = find_run(now)
+    found = find_runs(now)
     if found is None:
         return None, SourceStatus("ecmwf", False, time.time() - t0, "no complete 00z/12z run")
-    run, mirror = found
+    run, mirrors = found
+    # A mirror can start failing mid-download (S3 answered only 503 on 2026-12-03 21:37 UTC): try the next one.
+    best: tuple[PointData | None, SourceStatus] | None = None
+    for mirror in mirrors:
+        try:
+            result = _fetch_from(mirror, run, lats, lons, t0, workers, steps)
+        except Exception as e:  # noqa: BLE001 — one dead mirror must not end the build
+            log.warning("ECMWF mirror %s failed: %s", mirror, e)
+            continue
+        if result[1].ok:
+            return result
+        log.warning("ECMWF mirror %s incomplete (%s), trying the next one", mirror, result[1].detail)
+        if best is None or (result[0] is not None and best[0] is None):
+            best = result
+    return best or (None, SourceStatus("ecmwf", False, time.time() - t0, "every mirror failed", 0,
+                                       run.strftime("%Y-%m-%dT%HZ")))
+
+
+def _fetch_from(mirror: str, run: dt.datetime, lats: np.ndarray, lons: np.ndarray, t0: float, workers: int,
+                steps: list[int] | None) -> tuple[PointData | None, SourceStatus]:
     run_s = run.strftime("%Y-%m-%dT%HZ")
     steps = steps or config.ECMWF_STEPS
     log.info("ECMWF run %s from %s (%d steps)", run_s, mirror, len(steps))
