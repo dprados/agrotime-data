@@ -26,7 +26,8 @@ ECMWF_FIELDS = {
 ECMWF_ALIASES = {"10fg": ("10fg", "10fg3", "10fg6")}
 
 # ------------------------------------------------------------------ DWD ICON-EU 0.0625° (CC BY 4.0)
-ICON_EU_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+# DWD reorganised its open-data server in 2026: /weather/nwp/v1/m/<model>/p/<VAR>/r/<run>/s/PT<step>H00M.grib2 (plain GRIB2).
+ICON_EU_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 ICON_EU_VARS = {"t_2m": "T_2M", "td_2m": "TD_2M", "u_10m": "U_10M", "v_10m": "V_10M",
                 "vmax_10m": "VMAX_10M", "tot_prec": "TOT_PREC", "clct": "CLCT"}
 ICON_EU_STEPS = list(range(0, 79)) + list(range(81, 121, 3))

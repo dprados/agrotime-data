@@ -1,11 +1,10 @@
 """DWD ICON-EU 0.0625° (CC BY 4.0, «Quelle: Deutscher Wetterdienst»), 0–120 h.
 
-One bz2-compressed GRIB2 file per variable and step. Domain lat 29.5–70.5: no Canaries
+One GRIB2 file per variable and step (new DWD layout since 2026: p/<VAR>/r/<run>/s/PT<step>H00M.grib2). Domain lat 29.5–70.5: no Canaries
 (those points keep ECMWF).
 """
 from __future__ import annotations
 
-import bz2
 import datetime as dt
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,13 +12,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 
 from .. import config
-from .base import SourceStatus, decode_grib, http_exists, http_get, log
+from . import icon_native
+from .base import SourceStatus, http_exists, http_get, log
 from .points import Extractor, PointData, stack
 
 
 def _url(run: dt.datetime, var: str, step: int) -> str:
-    return (f"{config.ICON_EU_BASE}/{run:%H}/{var}/icon-eu_europe_regular-lat-lon_single-level_"
-            f"{run:%Y%m%d%H}_{step:03d}_{config.ICON_EU_VARS[var]}.grib2.bz2")
+    return f"{config.ICON_EU_BASE}/{config.ICON_EU_VARS[var]}/r/{run:%Y-%m-%dT%H}:00/s/PT{step:03d}H00M.grib2"
 
 
 def find_run(now: dt.datetime) -> dt.datetime | None:
@@ -47,9 +46,11 @@ def fetch(lats: np.ndarray, lons: np.ndarray, now: dt.datetime, workers: int = 1
     per_t: dict[int, dict[str, np.ndarray]] = {}
     nbytes, failures = 0, 0
 
+    index = icon_native.load_index(run)
+
     def work(var, step):
         raw = http_get(_url(run, var, step))
-        fld = decode_grib(bz2.decompress(raw))
+        fld = icon_native.decode(raw, index)
         vals = ext(fld.grid, fld.values)
         vals[~inside] = np.nan
         return var, fld.valid_time, vals, len(raw)

@@ -155,3 +155,5 @@ daily days): 859 stations, 850 usable, 6 suspect; 8 requests on the first run (2
 `gauges` 751); with longitude > 7 W (Spain): 85.3 % → 95.7 %; Canarias 0 → 60 %. Ratios found
 (1° boxes): 0.68 (43_-6, Asturias west) to the clamp 3.0 (Andalucía west, Madrid 40_-4, Toledo
 39_-5); network 1.58. The «Gauges» workflow then keeps the hourly store complete.
+
+**DWD ICON-EU (2026-12-04):** DWD retired the regular-lat-lon files (`icon-eu/grib/...bz2`) and now publishes only the native triangular grid under `weather/nwp/v1/m/icon-eu/p/<VAR>/r/<run>/s/PT<step>H00M.grib2`. `sources/icon_native.py` reads the cell centres (`CLAT`/`CLON`) and resamples each field onto the old regular 0.0625° grid with nearest neighbour (scipy `cKDTree`), so the rest of the pipeline is unchanged. Needs `scipy`.
