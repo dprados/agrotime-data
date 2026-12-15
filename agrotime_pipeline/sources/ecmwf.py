@@ -99,6 +99,15 @@ def _fetch_from(mirror: str, run: dt.datetime, lats: np.ndarray, lons: np.ndarra
                 indexes[futs[f]] = parse_index(f.result().decode())
             except Exception as e:
                 log.warning("ECMWF index %sh failed: %s", futs[f], e)
+    # S3 answers "SlowDown" under load (2026-12-14): retry the missing indexes once, one by one.
+    # Step 0 matters most: it carries the orography and land mask the history step needs.
+    for s in [s for s in steps if s not in indexes]:
+        time.sleep(3)
+        try:
+            indexes[s] = parse_index(http_get(_url(mirror, run, s, "index")).decode())
+            log.info("ECMWF index %sh ok on retry", s)
+        except Exception as e:
+            log.warning("ECMWF index %sh failed again: %s", s, e)
 
     static: dict[str, np.ndarray] = {}
     nbytes = 0

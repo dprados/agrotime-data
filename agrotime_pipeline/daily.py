@@ -37,6 +37,9 @@ def save_ifs_hourly(path: str, t0: int, steps, fields, tiles: list[Tile], elev: 
     """Keep the hourly 0–30 h blend of a 00z run for tomorrow's `append_ifs`."""
     steps = np.asarray(steps)
     sel = np.nonzero(steps <= 30)[0]
+    # No orography when ECMWF's step-0 index failed: store NaN, never None (an object array
+    # that np.load(allow_pickle=False) refuses — the history step failed on it on 2026-12-15).
+    elev = np.full(fields["t"].shape[0], np.nan) if elev is None else np.asarray(elev, dtype=float)
     np.savez_compressed(
         path, run=run, times=t0 + steps[sel] * H, tiles=np.array([t.id for t in tiles]), elev=elev,
         t=fields["t"][:, sel], td=fields["td"][:, sel], skt=fields["skt"][:, sel],
@@ -60,9 +63,14 @@ def append_saved_day(path: str, state_hist: str, today: dt.date) -> list[str]:
     # Load each array ONCE: every `z[name]` access on an NpzFile decompresses the whole array again,
     # and `z[name][i]` keeps that full copy alive. Per point that was ~150 GB (runner OOM, 2026-12-02).
     arrays = {n: z[n] for n in names}
-    elevs = z["elev"]
+    try:
+        elevs = np.asarray(z["elev"], dtype=float)
+    except ValueError:  # files saved before 2026-12-15 could hold None (object array)
+        elevs = None
     by_point = {pid: {n: arrays[n][i] for n in names} for i, pid in enumerate(ids)}
-    elev = {pid: float(elevs[i]) for i, pid in enumerate(ids)}
+    # Without the model orography, append_ifs falls back to ERA5's.
+    elev = None if elevs is None or not np.isfinite(elevs).any() else \
+        {pid: float(elevs[i]) for i, pid in enumerate(ids)}
     return history.append_ifs(day, z["times"], by_point, state_hist, elev_by_point=elev)
 
 

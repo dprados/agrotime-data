@@ -13,6 +13,11 @@ GitHub Actions builds the data twice a day and publishes static JSON on GitHub P
 Internal state (per-tile history, alert ledger, last 00z hours, 32 days of hourly radar rain per point) lives in `actions/cache` with a
 backup as the asset of the `state` release.
 
+**Last 00z hours (`ifs_hourly.npz`).** Saved by the 00z run and appended to the history by the next day's run.
+ECMWF's S3 sometimes answers "SlowDown"; missing indexes are retried once, one by one. If the step-0 index
+(orography) is still missing, the file stores NaN elevation and the history falls back to ERA5 orography
+(2026-12-15: a `None` elevation made `np.load` fail and the history step stayed degraded).
+
 ## Sources and licences
 - ECMWF IFS open data 0.1° — CC BY 4.0. Two mirrors (`config.ECMWF_MIRRORS`: AWS S3, then data.ecmwf.int); if one fails or
   comes back incomplete mid-download, the build retries the whole run from the next (S3 answered only 503 on 2026-12-03).
